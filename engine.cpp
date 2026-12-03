@@ -1,8 +1,8 @@
-// engine.cpp  --  Project 4 (part b): K-Means + Region Growing, written from scratch.
-// No OpenCV, no external libraries (C++ standard library only).
+// engine.cpp  --  Project 4 (part b): K-Means + Region Growing + Otsu + Iterative Optimal thresholding
+// Written from scratch. No OpenCV, no external libraries (C++ standard library only).
 //
 // Build (MinGW-w64, 64-bit):
-//   g++ -O2 -shared -static-libgcc -static-libstdc++ -o engine.dll engine.cpp
+//   g++ -O2 -shared -static -o engine.dll engine.cpp
 // Build (MSVC, x64 Native Tools prompt):
 //   cl /O2 /EHsc /LD engine.cpp /Fe:engine.dll
 //
@@ -379,4 +379,85 @@ API int histogram_peak_seeds(const uint8_t* img, int w, int h, int ch, int n,
         ++found;
     }
     return found;
+}
+
+// ===========================================================================
+// THRESHOLDING  (input: 8-bit gray image; output: binary 0 / 255)
+//   pixel > T  -> 255 (foreground),  pixel <= T -> 0 (background)
+//
+// method ids:
+//   0 = Otsu                       (maximise between-class variance)
+//   1 = Iterative optimal          (T0 = (Imin + Imax) / 2,
+//                                   L = {I <= T}, H = {I > T},
+//                                   T_new = (mean(L) + mean(H)) / 2,
+//                                   repeat until |T_new - T_old| < eps)
+// ===========================================================================
+static const double NANV = std::numeric_limits<double>::quiet_NaN();
+
+// ---- Otsu: sigma_b^2(t) = w0(t) * w1(t) * (mu0(t) - mu1(t))^2 -------------
+static int thr_otsu(const long* hist, long N, double* curve) {
+    double sumAll = 0.0;
+    for (int i = 0; i < 256; ++i) sumAll += (double)i * hist[i];
+    double wB = 0.0, sumB = 0.0, best = -1.0;
+    int bestT = -1;
+    for (int t = 0; t < 256; ++t) {
+        wB += (double)hist[t];
+        sumB += (double)t * hist[t];
+        double wF = (double)N - wB;
+        if (wB <= 0.0 || wF <= 0.0) { if (curve) curve[t] = 0.0; continue; }
+        double mB = sumB / wB, mF = (sumAll - sumB) / wF;
+        double var = wB * wF * (mB - mF) * (mB - mF) / ((double)N * (double)N);
+        if (curve) curve[t] = var;
+        if (var > best) { best = var; bestT = t; }
+    }
+    if (bestT < 0) bestT = (int)(sumAll / (double)N + 0.5);   // flat image
+    return bestT;
+}
+
+// ---- Iterative optimal threshold (Ridler-Calvard) --------------------------
+static int thr_iterative(const long* hist, long N) {
+    (void)N;
+    int imin = 0;   while (imin < 255 && hist[imin] == 0) ++imin;
+    int imax = 255; while (imax > 0 && hist[imax] == 0) --imax;
+
+    double T = 0.5 * (imin + imax);                 // T0 = (Imin + Imax) / 2
+    const double EPS = 1e-3;
+    for (int iter = 0; iter < 256; ++iter) {
+        int ti = (int)std::floor(T);                // L: I <= T , H: I > T
+        double n1 = 0, s1 = 0, n2 = 0, s2 = 0;
+        for (int i = 0; i < 256; ++i) {
+            if (i <= ti) { n1 += hist[i]; s1 += (double)i * hist[i]; }
+            else         { n2 += hist[i]; s2 += (double)i * hist[i]; }
+        }
+        if (n1 <= 0.0 || n2 <= 0.0) break;          // flat image
+        double nT = 0.5 * (s1 / n1 + s2 / n2);      // (muL + muH) / 2
+        bool done = std::fabs(nT - T) < EPS;        // |Tnew - Told| < eps
+        T = nT;
+        if (done) break;
+    }
+    int r = (int)std::floor(T);                     // same split as `pixel > T`
+    return r < 0 ? 0 : (r > 255 ? 255 : r);
+}
+
+static int thr_dispatch(int method, const long* hist, long N, double* curve) {
+    if (method == 1) return thr_iterative(hist, N);
+    return thr_otsu(hist, N, curve);
+}
+
+// Global threshold over the whole image.
+//   hist_out : int32[256]   gray-level histogram
+//   curve_out: double[256]  Otsu -> between-class variance,
+//                           iterative -> all NaN (no curve)
+// Returns the threshold T (0..255), or <0 on bad arguments.
+API int global_threshold(const uint8_t* gray, int w, int h, int method,
+                         uint8_t* out, int32_t* hist_out, double* curve_out) {
+    if (!gray || !out || w <= 0 || h <= 0 || method < 0 || method > 1) return -1;
+    long N = (long)w * h;
+    long hist[256] = {0};
+    for (long i = 0; i < N; ++i) hist[gray[i]]++;
+    if (hist_out) for (int i = 0; i < 256; ++i) hist_out[i] = (int32_t)hist[i];
+    if (curve_out) for (int i = 0; i < 256; ++i) curve_out[i] = NANV;
+    int T = thr_dispatch(method, hist, N, curve_out);
+    for (long i = 0; i < N; ++i) out[i] = gray[i] > T ? 255 : 0;
+    return T;
 }
