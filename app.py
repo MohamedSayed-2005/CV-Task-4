@@ -1,10 +1,11 @@
 """
 app.py -- Project 4 (part b) Streamlit frontend.
-My tab : K-Means + Region Growing   (all maths is in engine.cpp -> engine.dll)
-Others : placeholder tabs, teammates fill in their own render_*() function.
+My tabs : K-Means + Region Growing, Otsu, Optimal Thresholding (iterative)
+          (all maths is in engine.cpp -> engine.dll)
+Others  : placeholder tabs, teammates fill in their own render_*() function.
 
 Compile the engine first (64-bit, same bitness as your Python):
-    g++ -O2 -shared -static-libgcc -static-libstdc++ -o engine.dll engine.cpp
+    g++ -O2 -shared -static -o engine.dll engine.cpp
     (or MSVC:  cl /O2 /EHsc /LD engine.cpp /Fe:engine.dll)
 Run:
     streamlit run app.py
@@ -27,6 +28,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 u8 = np.ctypeslib.ndpointer(np.uint8, flags="C_CONTIGUOUS")
 i32 = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
 f32 = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
+f64 = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS")
+
+# threshold method ids (must match engine.cpp)
+M_OTSU, M_ITERATIVE = 0, 1
 
 
 @st.cache_resource
@@ -81,6 +86,11 @@ def load_engine():
     lib.histogram_peak_seeds.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                          ctypes.c_int, ctypes.c_int, i32]
     lib.histogram_peak_seeds.restype = ctypes.c_int
+
+    # ---- thresholding ----
+    lib.global_threshold.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                     u8, i32, f64]
+    lib.global_threshold.restype = ctypes.c_int
     return lib
 
 
@@ -120,6 +130,18 @@ def run_region_grow(lib, img, seeds, threshold):
     if assigned < 0:
         raise RuntimeError(f"region_grow failed (code {assigned})")
     return out, labels, assigned
+
+
+def run_global_threshold(lib, gray, method):
+    h, w = gray.shape
+    src = np.ascontiguousarray(gray)
+    out = np.empty((h, w), np.uint8)
+    hist = np.zeros(256, np.int32)
+    curve = np.full(256, np.nan, np.float64)
+    t = lib.global_threshold(src, w, h, method, out, hist, curve)
+    if t < 0:
+        raise RuntimeError(f"global_threshold failed (code {t})")
+    return out, int(t), hist, curve
 
 
 def auto_seeds(lib, img, mode, n, gap):
@@ -164,8 +186,15 @@ def show(target, image, caption):
 
 
 # ----------------------------------------------------------------------------
-# MY TAB: K-Means + Region Growing
+# MY TAB 1: K-Means + Region Growing
+# Results are kept in st.session_state, so moving a slider does NOT clear them;
+# they are only replaced when the Run button is pressed again.
 # ----------------------------------------------------------------------------
+def _sig(up):
+    """Identify the uploaded file, so results of an old image are never shown for a new one."""
+    return (up.name, up.size)
+
+
 def render_kmeans_region_growing_tab(lib):
     st.subheader("K-Means & Region Growing")
     up = st.file_uploader("Gray / color image", type=["png", "jpg", "jpeg", "bmp", "tif", "tiff"],
@@ -173,6 +202,7 @@ def render_kmeans_region_growing_tab(lib):
     if up is None:
         st.info("Upload an image to start.")
         return
+    sig = _sig(up)
 
     rgb = np.array(Image.open(up).convert("RGB"), dtype=np.uint8)
     mode = st.radio("Treat image as", ["Color (RGB)", "Grayscale"], horizontal=True, key="kmrg_mode")
@@ -196,18 +226,21 @@ def render_kmeans_region_growing_tab(lib):
             with st.spinner("Clustering..."):
                 out, labels, centers, sse, iters = run_kmeans(
                     lib, img, k, 1 if init == "K-Means++" else 0, max_iter, restarts, int(seed))
-            a, b = st.columns(2)
-            show(a, img, "Input")
-            show(b, out, f"K-Means (K={k})")
-            st.write(f"**SSE:** {sse:,.1f}  |  **Iterations (best run):** {iters}")
             counts = np.bincount(labels.reshape(-1), minlength=k)
-            rows = []
-            for j in range(k):
-                rows.append({"cluster": j,
-                             "center": ", ".join(f"{v:.1f}" for v in centers[j]),
-                             "pixels": int(counts[j]),
-                             "share %": round(100.0 * counts[j] / (w * h), 2)})
-            st.dataframe(rows)
+            rows = [{"cluster": j,
+                     "center": ", ".join(f"{v:.1f}" for v in centers[j]),
+                     "pixels": int(counts[j]),
+                     "share %": round(100.0 * counts[j] / (w * h), 2)} for j in range(k)]
+            st.session_state["km_res"] = dict(sig=sig, inp=img, out=out, k=k,
+                                              sse=sse, iters=iters, rows=rows)
+
+        res = st.session_state.get("km_res")
+        if res and res["sig"] == sig:
+            a, b = st.columns(2)
+            show(a, res["inp"], "Input")
+            show(b, res["out"], f"K-Means (K={res['k']})")
+            st.write(f"**SSE:** {res['sse']:,.1f}  |  **Iterations (best run):** {res['iters']}")
+            st.dataframe(res["rows"])
 
     # ---------------- Region Growing ----------------
     with tab_rg:
@@ -234,15 +267,154 @@ def render_kmeans_region_growing_tab(lib):
             else:
                 with st.spinner("Growing regions..."):
                     out, labels, assigned = run_region_grow(lib, img, seeds, thr)
-                a, b, c = st.columns(3)
-                show(a, img, "Input")
-                show(b, mark_seeds(img, seeds), "Seeds (red)")
-                show(c, out, "Grown regions (black = not reached)")
-                st.write(f"**Pixels assigned:** {assigned:,} of {w * h:,} "
-                         f"({100.0 * assigned / (w * h):.1f}%)")
                 counts = np.bincount(labels.reshape(-1), minlength=len(seeds) + 1)
-                st.dataframe([{"region": i + 1, "seed": f"({seeds[i][0]},{seeds[i][1]})",
-                               "pixels": int(counts[i + 1])} for i in range(len(seeds))])
+                rows = [{"region": i + 1, "seed": f"({seeds[i][0]},{seeds[i][1]})",
+                         "pixels": int(counts[i + 1])} for i in range(len(seeds))]
+                st.session_state["rg_res"] = dict(sig=sig, inp=img, marked=mark_seeds(img, seeds),
+                                                  out=out, assigned=assigned, rows=rows,
+                                                  total=w * h)
+
+        res = st.session_state.get("rg_res")
+        if res and res["sig"] == sig:
+            a, b, c = st.columns(3)
+            show(a, res["inp"], "Input")
+            show(b, res["marked"], "Seeds (red)")
+            show(c, res["out"], "Grown regions (black = not reached)")
+            st.write(f"**Pixels assigned:** {res['assigned']:,} of {res['total']:,} "
+                     f"({100.0 * res['assigned'] / res['total']:.1f}%)")
+            st.dataframe(res["rows"])
+
+
+# ----------------------------------------------------------------------------
+# Shared UI for the two thresholding tabs (global threshold only)
+# ----------------------------------------------------------------------------
+def _show_chart(chart):
+    try:
+        st.altair_chart(chart, width="stretch")
+    except Exception:
+        st.altair_chart(chart, use_container_width=True)
+
+
+def _plot_histogram(hist, T, log_scale):
+    """Large 256-bin histogram with labelled axes and the threshold as a red line."""
+    import altair as alt
+    import pandas as pd
+    df = pd.DataFrame({"gray": np.arange(256), "count": hist.astype(np.int64)})
+    ticks = list(range(0, 256, 16)) + [255]
+    base = alt.Chart(df).mark_area(
+        interpolate="step-after", opacity=0.75, color="#4c78a8",
+        line={"color": "#1f4e79", "strokeWidth": 1.5}
+    ).encode(
+        x=alt.X("gray:Q", title="Gray level (0 = black, 255 = white)",
+                scale=alt.Scale(domain=[0, 255], nice=False),
+                axis=alt.Axis(values=ticks, labelFontSize=13, titleFontSize=15)),
+        y=alt.Y("count:Q", title="Pixel count",
+                scale=alt.Scale(type="symlog" if log_scale else "linear"),
+                axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
+        tooltip=[alt.Tooltip("gray:Q", title="Gray level"),
+                 alt.Tooltip("count:Q", title="Pixels")])
+    tdf = pd.DataFrame({"T": [T]})
+    rule = alt.Chart(tdf).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
+    label = alt.Chart(tdf).mark_text(align="left", dx=8, dy=10, color="red",
+                                     fontSize=16, fontWeight="bold"
+                                     ).encode(x="T:Q", y=alt.value(0), text=alt.value(f"T = {T}"))
+    _show_chart((base + rule + label).properties(height=450, title="Gray-level histogram"))
+
+
+def _plot_curve(curve, T, y_title, title):
+    """Criterion curve versus threshold, with the chosen T marked."""
+    import altair as alt
+    import pandas as pd
+    df = pd.DataFrame({"T": np.arange(256), "v": curve}).dropna()
+    line = alt.Chart(df).mark_line(color="#2ca02c", strokeWidth=2.5).encode(
+        x=alt.X("T:Q", title="Threshold T (gray level)",
+                scale=alt.Scale(domain=[0, 255], nice=False),
+                axis=alt.Axis(values=list(range(0, 256, 16)) + [255],
+                              labelFontSize=13, titleFontSize=15)),
+        y=alt.Y("v:Q", title=y_title, scale=alt.Scale(zero=False),
+                axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
+        tooltip=[alt.Tooltip("T:Q", title="T"), alt.Tooltip("v:Q", title=y_title)])
+    rule = alt.Chart(pd.DataFrame({"T": [T]})).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
+    _show_chart((line + rule).properties(height=400, title=title))
+
+
+def render_threshold_ui(lib, key, title, methods, curve_ylabel, curve_title):
+    """
+    methods: dict {label: method_id}. One entry -> no selector is shown.
+    curve_ylabel / curve_title: y-axis label and chart title of the criterion curve.
+    The result stays on screen (session_state) until Run is pressed again.
+    """
+    st.subheader(title)
+    up = st.file_uploader("Gray / color image", type=["png", "jpg", "jpeg", "bmp", "tif", "tiff"],
+                          key=f"{key}_upload")
+    if up is None:
+        st.info("Upload an image to start.")
+        return
+    sig = _sig(up)
+
+    rgb = np.array(Image.open(up).convert("RGB"), dtype=np.uint8)
+    gray = to_gray(lib, rgb)               # thresholding works on intensity
+    h, w = gray.shape
+    st.caption(f"{w} x {h} px (converted to grayscale)")
+
+    labels = list(methods.keys())
+    if len(labels) > 1:
+        label = st.selectbox("Algorithm", labels, key=f"{key}_alg")
+    else:
+        label = labels[0]
+    method = methods[label]
+
+    o1, o2 = st.columns(2)
+    invert = o1.checkbox("Invert result", False, key=f"{key}_inv")
+    log_scale = o2.checkbox("Log scale for histogram counts", False, key=f"{key}_log")
+
+    if st.button(f"Run {title}", key=f"{key}_run"):
+        with st.spinner("Thresholding..."):
+            out, T, hist, curve = run_global_threshold(lib, gray, method)
+        if invert:
+            out = 255 - out
+        st.session_state[f"{key}_res"] = dict(sig=sig, gray=gray, out=out, T=T, hist=hist,
+                                              curve=curve, label=label, w=w, h=h)
+
+    res = st.session_state.get(f"{key}_res")
+    if not res or res["sig"] != sig:
+        return
+
+    a, b = st.columns(2)
+    show(a, res["gray"], "Input (gray)")
+    show(b, res["out"], res["label"])
+
+    fg = int((res["out"] == 255).sum())
+    m1, m2 = st.columns(2)
+    m1.metric("Threshold T", res["T"])
+    m2.metric("White pixels", f"{100.0 * fg / (res['w'] * res['h']):.1f}%")
+
+    _plot_histogram(res["hist"], res["T"], log_scale)
+
+    # curve is all-NaN for the iterative method, so no curve plot is drawn for it
+    if not np.all(np.isnan(res["curve"])) and res["label"] == label:
+        _plot_curve(res["curve"], res["T"], curve_ylabel, curve_title)
+
+
+# ----------------------------------------------------------------------------
+# MY TAB 2: Otsu
+# ----------------------------------------------------------------------------
+def render_otsu_tab(lib):
+    render_threshold_ui(
+        lib, key="otsu", title="Otsu Thresholding",
+        methods={"Otsu (max between-class variance)": M_OTSU},
+        curve_ylabel="Between-class variance \u03c3\u00b2_B(T)",
+        curve_title="Between-class variance (global, as a function of T)")
+
+
+# ----------------------------------------------------------------------------
+# MY TAB 3: Optimal thresholding (iterative)
+# ----------------------------------------------------------------------------
+def render_optimal_tab(lib):
+    render_threshold_ui(
+        lib, key="opt", title="Optimal Thresholding",
+        methods={"Iterative Optimal Thresholding": M_ITERATIVE},
+        curve_ylabel="", curve_title="")
 
 
 # ----------------------------------------------------------------------------
@@ -266,15 +438,20 @@ def main():
     lib = load_engine()
     if lib is None:
         st.error("engine.dll not found next to app.py. Compile engine.cpp first:\n\n"
-                 "`g++ -O2 -shared -static-libgcc -static-libstdc++ -o engine.dll engine.cpp`")
+                 "`g++ -O2 -shared -static -o engine.dll engine.cpp`")
         st.stop()
 
-    t1, t2, t3 = st.tabs(["K-Means & Region Growing", "Agglomerative", "Mean Shift"])
+    t1, t2, t3, t4, t5 = st.tabs(["K-Means & Region Growing", "Otsu", "Optimal Thresholding",
+                                  "Agglomerative", "Mean Shift"])
     with t1:
         render_kmeans_region_growing_tab(lib)
     with t2:
-        render_agglomerative_tab(lib)
+        render_otsu_tab(lib)
     with t3:
+        render_optimal_tab(lib)
+    with t4:
+        render_agglomerative_tab(lib)
+    with t5:
         render_mean_shift_tab(lib)
 
 
