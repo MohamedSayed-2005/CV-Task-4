@@ -1,8 +1,10 @@
 """
 app.py -- Project 4 (part b) Streamlit frontend.
-My tabs : K-Means + Region Growing, Otsu, Optimal Thresholding (iterative)
+UI     : the image is uploaded ONCE in the sidebar; the method and its settings are chosen
+         in the sidebar too. "Compare two methods" shows two results side by side.
+Methods : K-Means, Region Growing, Otsu, Optimal (iterative), Spectral (multi-level),
+          Local thresholding, Agglomerative clustering, Mean Shift
           (all maths is in engine.cpp -> engine.dll)
-Others  : placeholder tabs, teammates fill in their own render_*() function.
 
 Compile the engine first (64-bit, same bitness as your Python):
     g++ -O2 -shared -static -o engine.dll engine.cpp
@@ -91,6 +93,32 @@ def load_engine():
     lib.global_threshold.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                      u8, i32, f64]
     lib.global_threshold.restype = ctypes.c_int
+
+    # ---- spectral / local thresholding ----
+    lib.spectral_threshold.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, u8, u8, i32, i32, i32, f64,
+                                       ctypes.POINTER(ctypes.c_double)]
+    lib.spectral_threshold.restype = ctypes.c_int
+
+    lib.local_threshold.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_double, ctypes.c_int, ctypes.c_int, u8, u8]
+    lib.local_threshold.restype = ctypes.c_int
+
+    # ---- agglomerative / mean shift ----
+    lib.agglomerative_segment.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_int, ctypes.c_int, ctypes.c_double,
+                                          u8, i32, f32, i32, f64, i32]
+    lib.agglomerative_segment.restype = ctypes.c_int
+
+    lib.resize_area.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                u8, ctypes.c_int, ctypes.c_int]
+    lib.resize_area.restype = None
+
+    lib.mean_shift_segment.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_double, ctypes.c_double, ctypes.c_int,
+                                       u8, u8, i32, f64]
+    lib.mean_shift_segment.restype = ctypes.c_int
     return lib
 
 
@@ -144,6 +172,106 @@ def run_global_threshold(lib, gray, method):
     return out, int(t), hist, curve
 
 
+def run_spectral(lib, gray, method, n_classes, smooth):
+    h, w = gray.shape
+    src = np.ascontiguousarray(gray)
+    out = np.empty((h, w), np.uint8)
+    labels = np.empty((h, w), np.uint8)
+    hist = np.zeros(256, np.int32)
+    thr = np.full(16, -1, np.int32)
+    peaks = np.full(16, -1, np.int32)
+    means = np.zeros(16, np.float64)
+    sep = ctypes.c_double()
+    nt = lib.spectral_threshold(src, w, h, method, n_classes, smooth, out, labels,
+                                hist, thr, peaks, means, ctypes.byref(sep))
+    if nt < 0:
+        raise RuntimeError(f"spectral_threshold failed (code {nt})")
+    return dict(out=out, labels=labels, hist=hist, thr=[int(t) for t in thr[:nt]],
+                peaks=[int(p) for p in peaks if p >= 0], means=means[:nt + 1].copy(),
+                sep=sep.value)
+
+
+def run_local_threshold(lib, gray, method, block, param, interpolate, min_contrast):
+    h, w = gray.shape
+    src = np.ascontiguousarray(gray)
+    out = np.empty((h, w), np.uint8)
+    tmap = np.empty((h, w), np.uint8)
+    rc = lib.local_threshold(src, w, h, method, int(block), float(param),
+                             int(interpolate), int(min_contrast), out, tmap)
+    if rc < 0:
+        raise RuntimeError(f"local_threshold failed (code {rc})")
+    return out, tmap
+
+
+AGG_MAXM = 1500
+
+
+def run_agglomerative(lib, img, levels, linkage, k, dist_thr):
+    h, w = img.shape[:2]
+    ch = 1 if img.ndim == 2 else 3
+    src = np.ascontiguousarray(img)
+    out = np.empty_like(src)
+    labels = np.empty((h, w), np.int32)
+    centers = np.zeros(AGG_MAXM * ch, np.float32)
+    counts = np.zeros(AGG_MAXM, np.int32)
+    heights = np.zeros(AGG_MAXM, np.float64)
+    info = np.zeros(4, np.int32)
+    n = lib.agglomerative_segment(src, w, h, ch, int(levels), int(linkage), int(k), float(dist_thr),
+                                  out, labels, centers, counts, heights, info)
+    if n < 0:
+        raise RuntimeError(f"agglomerative_segment failed (code {n})")
+    return out, labels, centers[:n * ch].reshape(n, ch), counts[:n], heights[:info[3]].copy(), info
+
+
+def resize_to_max_side(lib, img, max_side):
+    h, w = img.shape[:2]
+    s = max(h, w)
+    if s <= max_side:
+        return img
+    f = max_side / s
+    nw, nh = max(1, int(round(w * f))), max(1, int(round(h * f)))
+    ch = 1 if img.ndim == 2 else 3
+    dst = np.empty((nh, nw) if ch == 1 else (nh, nw, 3), np.uint8)
+    lib.resize_area(np.ascontiguousarray(img), w, h, ch, dst, nw, nh)
+    return dst
+
+
+def run_mean_shift(lib, img, hs, hr, kernel, max_iter, eps, merge_frac, min_size):
+    h, w = img.shape[:2]
+    ch = 1 if img.ndim == 2 else 3
+    src = np.ascontiguousarray(img)
+    filtered = np.empty_like(src)
+    out = np.empty_like(src)
+    labels = np.empty((h, w), np.int32)
+    stats = np.zeros(2, np.float64)
+    n = lib.mean_shift_segment(src, w, h, ch, float(hs), float(hr), int(kernel), int(max_iter),
+                               float(eps), float(merge_frac), int(min_size),
+                               filtered, out, labels, stats)
+    if n < 0:
+        raise RuntimeError(f"mean_shift_segment failed (code {n})")
+    return filtered, out, labels, n, stats[0]
+
+
+PALETTE = np.array([[31, 119, 180], [255, 127, 14], [44, 160, 44], [214, 39, 40],
+                    [148, 103, 189], [140, 86, 75], [227, 119, 194], [188, 189, 34],
+                    [23, 190, 207], [127, 127, 127]], np.uint8)
+
+
+def colorize_labels(labels):
+    """Display only: one flat colour per class index."""
+    return PALETTE[labels.astype(np.int64) % len(PALETTE)]
+
+
+def boundaries_overlay(img, labels):
+    """Display only: red lines where the region label changes."""
+    rgb = np.stack([img] * 3, axis=-1) if img.ndim == 2 else img.copy()
+    edge = np.zeros(labels.shape, bool)
+    edge[:, :-1] |= labels[:, :-1] != labels[:, 1:]
+    edge[:-1, :] |= labels[:-1, :] != labels[1:, :]
+    rgb[edge] = (255, 0, 0)
+    return rgb
+
+
 def auto_seeds(lib, img, mode, n, gap):
     h, w = img.shape[:2]
     ch = 1 if img.ndim == 2 else 3
@@ -186,107 +314,7 @@ def show(target, image, caption):
 
 
 # ----------------------------------------------------------------------------
-# MY TAB 1: K-Means + Region Growing
-# Results are kept in st.session_state, so moving a slider does NOT clear them;
-# they are only replaced when the Run button is pressed again.
-# ----------------------------------------------------------------------------
-def _sig(up):
-    """Identify the uploaded file, so results of an old image are never shown for a new one."""
-    return (up.name, up.size)
-
-
-def render_kmeans_region_growing_tab(lib):
-    st.subheader("K-Means & Region Growing")
-    up = st.file_uploader("Gray / color image", type=["png", "jpg", "jpeg", "bmp", "tif", "tiff"],
-                          key="kmrg_upload")
-    if up is None:
-        st.info("Upload an image to start.")
-        return
-    sig = _sig(up)
-
-    rgb = np.array(Image.open(up).convert("RGB"), dtype=np.uint8)
-    mode = st.radio("Treat image as", ["Color (RGB)", "Grayscale"], horizontal=True, key="kmrg_mode")
-    img = to_gray(lib, rgb) if mode == "Grayscale" else rgb
-    h, w = img.shape[:2]
-    st.caption(f"{w} x {h} px")
-
-    tab_km, tab_rg = st.tabs(["K-Means", "Region Growing"])
-
-    # ---------------- K-Means ----------------
-    with tab_km:
-        c1, c2, c3 = st.columns(3)
-        k = c1.slider("K (clusters)", 2, 16, 4, key="km_k")
-        init = c2.selectbox("Initialization", ["Random", "K-Means++"], key="km_init")
-        restarts = c3.slider("Restarts", 1, 10, 3, key="km_restarts")
-        c4, c5 = st.columns(2)
-        max_iter = c4.slider("Max iterations", 5, 300, 100, key="km_iter")
-        seed = c5.number_input("Random seed", 0, 2**31 - 1, 42, key="km_seed")
-
-        if st.button("Run K-Means", key="km_run"):
-            with st.spinner("Clustering..."):
-                out, labels, centers, sse, iters = run_kmeans(
-                    lib, img, k, 1 if init == "K-Means++" else 0, max_iter, restarts, int(seed))
-            counts = np.bincount(labels.reshape(-1), minlength=k)
-            rows = [{"cluster": j,
-                     "center": ", ".join(f"{v:.1f}" for v in centers[j]),
-                     "pixels": int(counts[j]),
-                     "share %": round(100.0 * counts[j] / (w * h), 2)} for j in range(k)]
-            st.session_state["km_res"] = dict(sig=sig, inp=img, out=out, k=k,
-                                              sse=sse, iters=iters, rows=rows)
-
-        res = st.session_state.get("km_res")
-        if res and res["sig"] == sig:
-            a, b = st.columns(2)
-            show(a, res["inp"], "Input")
-            show(b, res["out"], f"K-Means (K={res['k']})")
-            st.write(f"**SSE:** {res['sse']:,.1f}  |  **Iterations (best run):** {res['iters']}")
-            st.dataframe(res["rows"])
-
-    # ---------------- Region Growing ----------------
-    with tab_rg:
-        seed_mode = st.radio("Seed selection",
-                             ["Manual (x, y)", "Brightest pixel(s)", "Histogram peaks"],
-                             horizontal=True, key="rg_seedmode")
-        if seed_mode == "Manual (x, y)":
-            txt = st.text_area("Seeds: one 'x,y' per line or separated by ';'",
-                               f"{w // 2},{h // 2}", key="rg_seedtxt")
-            seeds = parse_seeds(txt, w, h) if txt.strip() else []
-        else:
-            n = st.slider("Number of seeds", 1, 8, 2, key="rg_nseeds")
-            gap = st.slider("Min spacing (pixels)" if seed_mode == "Brightest pixel(s)"
-                            else "Min gray-level gap between peaks", 1, 100, 20, key="rg_gap")
-            seeds = auto_seeds(lib, img, seed_mode, n, gap)
-
-        thr_max = 255.0 if mode == "Grayscale" else 441.0
-        thr = st.slider("Threshold (distance to region mean)", 1.0, thr_max, 25.0, key="rg_thr")
-        st.caption("Seeds: " + (", ".join(f"({x},{y})" for x, y in seeds) if seeds else "none"))
-
-        if st.button("Run Region Growing", key="rg_run"):
-            if not seeds:
-                st.error("Need at least one valid seed inside the image.")
-            else:
-                with st.spinner("Growing regions..."):
-                    out, labels, assigned = run_region_grow(lib, img, seeds, thr)
-                counts = np.bincount(labels.reshape(-1), minlength=len(seeds) + 1)
-                rows = [{"region": i + 1, "seed": f"({seeds[i][0]},{seeds[i][1]})",
-                         "pixels": int(counts[i + 1])} for i in range(len(seeds))]
-                st.session_state["rg_res"] = dict(sig=sig, inp=img, marked=mark_seeds(img, seeds),
-                                                  out=out, assigned=assigned, rows=rows,
-                                                  total=w * h)
-
-        res = st.session_state.get("rg_res")
-        if res and res["sig"] == sig:
-            a, b, c = st.columns(3)
-            show(a, res["inp"], "Input")
-            show(b, res["marked"], "Seeds (red)")
-            show(c, res["out"], "Grown regions (black = not reached)")
-            st.write(f"**Pixels assigned:** {res['assigned']:,} of {res['total']:,} "
-                     f"({100.0 * res['assigned'] / res['total']:.1f}%)")
-            st.dataframe(res["rows"])
-
-
-# ----------------------------------------------------------------------------
-# Shared UI for the two thresholding tabs (global threshold only)
+# Plot helpers
 # ----------------------------------------------------------------------------
 def _show_chart(chart):
     try:
@@ -338,101 +366,392 @@ def _plot_curve(curve, T, y_title, title):
     _show_chart((line + rule).properties(height=400, title=title))
 
 
-def render_threshold_ui(lib, key, title, methods, curve_ylabel, curve_title):
-    """
-    methods: dict {label: method_id}. One entry -> no selector is shown.
-    curve_ylabel / curve_title: y-axis label and chart title of the criterion curve.
-    The result stays on screen (session_state) until Run is pressed again.
-    """
-    st.subheader(title)
-    up = st.file_uploader("Gray / color image", type=["png", "jpg", "jpeg", "bmp", "tif", "tiff"],
-                          key=f"{key}_upload")
-    if up is None:
-        st.info("Upload an image to start.")
+def _plot_histogram_multi(hist, thresholds, peaks, log_scale):
+    """Histogram with every threshold as a red line (and detected modes as green dashes)."""
+    import altair as alt
+    import pandas as pd
+    df = pd.DataFrame({"gray": np.arange(256), "count": hist.astype(np.int64)})
+    ticks = list(range(0, 256, 16)) + [255]
+    base = alt.Chart(df).mark_area(
+        interpolate="step-after", opacity=0.75, color="#4c78a8",
+        line={"color": "#1f4e79", "strokeWidth": 1.5}
+    ).encode(
+        x=alt.X("gray:Q", title="Gray level (0 = black, 255 = white)",
+                scale=alt.Scale(domain=[0, 255], nice=False),
+                axis=alt.Axis(values=ticks, labelFontSize=13, titleFontSize=15)),
+        y=alt.Y("count:Q", title="Pixel count",
+                scale=alt.Scale(type="symlog" if log_scale else "linear"),
+                axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
+        tooltip=[alt.Tooltip("gray:Q", title="Gray level"), alt.Tooltip("count:Q", title="Pixels")])
+    layers = base
+    if thresholds:
+        tdf = pd.DataFrame({"T": thresholds, "label": [f"T{i + 1}={t}" for i, t in enumerate(thresholds)]})
+        layers = layers + alt.Chart(tdf).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
+        layers = layers + alt.Chart(tdf).mark_text(
+            align="left", dx=6, dy=10, color="red", fontSize=15, fontWeight="bold"
+        ).encode(x="T:Q", y=alt.value(0), text="label:N")
+    if peaks:
+        pdf = pd.DataFrame({"P": peaks})
+        layers = layers + alt.Chart(pdf).mark_rule(
+            color="green", strokeWidth=2, strokeDash=[6, 4]).encode(x="P:Q")
+    _show_chart(layers.properties(height=450, title="Gray-level histogram"))
+
+
+def _plot_merge_heights(heights, m_init, n_final):
+    """Merge height vs. number of clusters left (the top of the dendrogram)."""
+    import altair as alt
+    import pandas as pd
+    left = m_init - 1 - np.arange(len(heights))
+    df = pd.DataFrame({"clusters": left, "height": heights})
+    df = df[df["clusters"] <= 40]
+    if df.empty:
         return
-    sig = _sig(up)
+    line = alt.Chart(df).mark_line(point=True, color="#2ca02c", strokeWidth=2.5).encode(
+        x=alt.X("clusters:Q", title="Clusters left after the merge",
+                axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
+        y=alt.Y("height:Q", title="Merge distance", scale=alt.Scale(zero=False),
+                axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
+        tooltip=["clusters", "height"])
+    rule = alt.Chart(pd.DataFrame({"n": [n_final]})).mark_rule(color="red", strokeWidth=3).encode(x="n:Q")
+    _show_chart((line + rule).properties(height=350, title="Dendrogram top: merge distance (red = chosen cut)"))
 
-    rgb = np.array(Image.open(up).convert("RGB"), dtype=np.uint8)
-    gray = to_gray(lib, rgb)               # thresholding works on intensity
-    h, w = gray.shape
-    st.caption(f"{w} x {h} px (converted to grayscale)")
 
-    labels = list(methods.keys())
-    if len(labels) > 1:
-        label = st.selectbox("Algorithm", labels, key=f"{key}_alg")
+# ----------------------------------------------------------------------------
+# UI building blocks
+#   Every method is described by two functions:
+#     settings(prefix, ctx) -> dict   draws its widgets in the SIDEBAR, returns the values
+#     run(lib, ctx, params) -> dict   calls the engine, returns what has to be displayed:
+#         images  : [(image, caption), ...]   (the first one is the input)
+#         metrics : [(label, short value), ...]
+#         info    : [markdown line, ...]
+#         table   : list of dict rows (or None)
+#         plots   : [("hist"|"curve"|"histmulti"|"merge", args...), ...]
+#         warning : text or None
+#   ctx = dict(sig, gray, img, as_gray, w, h): the image is uploaded ONCE (sidebar)
+#   and every method reads it from ctx.
+# ----------------------------------------------------------------------------
+IMG_TYPES = ["png", "jpg", "jpeg", "bmp", "tif", "tiff"]
+
+
+def _sig(up):
+    """Identify the uploaded file, so results of an old image are never shown for a new one."""
+    return (up.name, up.size)
+
+
+def show_grid(items, per_row):
+    for i in range(0, len(items), per_row):
+        row = items[i:i + per_row]
+        cols = st.columns(per_row)
+        for c, (img, cap) in zip(cols, row):
+            show(c, img, cap)
+
+
+def render_plot(spec):
+    kind, args = spec[0], spec[1:]
+    if kind == "hist":
+        _plot_histogram(*args)
+    elif kind == "curve":
+        _plot_curve(*args)
+    elif kind == "histmulti":
+        _plot_histogram_multi(*args)
+    elif kind == "merge":
+        _plot_merge_heights(*args)
+
+
+def display_result(res, compact):
+    """compact=True when two results are shown side by side (2 images per row)."""
+    if res.get("warning"):
+        st.warning(res["warning"])
+    imgs = res["images"]
+    show_grid(imgs, 2 if compact else min(4, len(imgs)))
+    for line in res.get("info") or []:
+        st.write(line)
+    if res.get("metrics"):
+        cols = st.columns(len(res["metrics"]))
+        for c, (label, value) in zip(cols, res["metrics"]):
+            c.metric(label, value)
+    if res.get("table"):
+        st.dataframe(res["table"])
+    for spec in res.get("plots") or []:
+        render_plot(spec)
+
+
+# ----------------------------------------------------------------------------
+# K-Means
+# ----------------------------------------------------------------------------
+def kmeans_settings(p, ctx):
+    k = st.slider("K (clusters)", 2, 16, 4, key=p + "k")
+    init = st.selectbox("Initialization", ["Random", "K-Means++"], key=p + "init")
+    restarts = st.slider("Restarts", 1, 10, 3, key=p + "rs")
+    max_iter = st.slider("Max iterations", 5, 300, 100, key=p + "it")
+    seed = st.number_input("Random seed", 0, 2**31 - 1, 42, key=p + "seed")
+    return dict(k=k, init=init, restarts=restarts, max_iter=max_iter, seed=int(seed))
+
+
+def kmeans_run(lib, ctx, prm):
+    img, w, h, k = ctx["img"], ctx["w"], ctx["h"], prm["k"]
+    out, labels, centers, sse, iters = run_kmeans(
+        lib, img, k, 1 if prm["init"] == "K-Means++" else 0,
+        prm["max_iter"], prm["restarts"], prm["seed"])
+    counts = np.bincount(labels.reshape(-1), minlength=k)
+    rows = [{"cluster": j, "center": ", ".join(f"{v:.1f}" for v in centers[j]),
+             "pixels": int(counts[j]), "share %": round(100.0 * counts[j] / (w * h), 2)}
+            for j in range(k)]
+    return dict(images=[(img, "Input"), (out, f"K-Means (K={k})")],
+                metrics=[("SSE", f"{sse:,.0f}"), ("Iterations", iters)], table=rows)
+
+
+# ----------------------------------------------------------------------------
+# Region Growing
+# ----------------------------------------------------------------------------
+def rg_settings(p, ctx):
+    img, w, h = ctx["img"], ctx["w"], ctx["h"]
+    seed_mode = st.radio("Seed selection", ["Manual (x, y)", "Brightest pixel(s)", "Histogram peaks"],
+                         key=p + "sm")
+    if seed_mode == "Manual (x, y)":
+        txt = st.text_area("Seeds: one 'x,y' per line or separated by ';'", f"{w // 2},{h // 2}",
+                           key=p + f"txt{w}x{h}")
+        try:
+            seeds = parse_seeds(txt, w, h) if txt.strip() else []
+        except ValueError:
+            seeds = []
+            st.warning("Could not read the seeds. Use the format x,y")
     else:
-        label = labels[0]
-    method = methods[label]
+        n = st.slider("Number of seeds", 1, 8, 2, key=p + "n")
+        gap = st.slider("Min spacing (pixels)" if seed_mode == "Brightest pixel(s)"
+                        else "Min gray-level gap between peaks", 1, 100, 20, key=p + "gap")
+        seeds = auto_seeds(lib_ref(), img, seed_mode, n, gap)
+    thr_max = 255.0 if ctx["as_gray"] else 441.0
+    thr = st.slider("Threshold (distance to region mean)", 1.0, thr_max, 25.0,
+                    key=p + ("thg" if ctx["as_gray"] else "thc"))
+    st.caption("Seeds: " + (", ".join(f"({x},{y})" for x, y in seeds) if seeds else "none"))
+    return dict(seeds=seeds, thr=thr)
 
-    o1, o2 = st.columns(2)
-    invert = o1.checkbox("Invert result", False, key=f"{key}_inv")
-    log_scale = o2.checkbox("Log scale for histogram counts", False, key=f"{key}_log")
 
-    if st.button(f"Run {title}", key=f"{key}_run"):
-        with st.spinner("Thresholding..."):
-            out, T, hist, curve = run_global_threshold(lib, gray, method)
-        if invert:
+def rg_run(lib, ctx, prm):
+    img, w, h, seeds = ctx["img"], ctx["w"], ctx["h"], prm["seeds"]
+    if not seeds:
+        raise RuntimeError("Region Growing needs at least one valid seed inside the image.")
+    out, labels, assigned = run_region_grow(lib, img, seeds, prm["thr"])
+    counts = np.bincount(labels.reshape(-1), minlength=len(seeds) + 1)
+    rows = [{"region": i + 1, "seed": f"({seeds[i][0]},{seeds[i][1]})", "pixels": int(counts[i + 1])}
+            for i in range(len(seeds))]
+    return dict(images=[(img, "Input"), (mark_seeds(img, seeds), "Seeds (red)"),
+                        (out, "Grown regions (black = not reached)")],
+                metrics=[("Pixels assigned", f"{assigned:,}"),
+                         ("Coverage", f"{100.0 * assigned / (w * h):.1f}%")],
+                table=rows)
+
+
+# ----------------------------------------------------------------------------
+# Otsu / Optimal (global thresholding)
+# ----------------------------------------------------------------------------
+def thr_settings(p, ctx):
+    invert = st.checkbox("Invert result", False, key=p + "inv")
+    log = st.checkbox("Log scale for histogram counts", False, key=p + "log")
+    return dict(invert=invert, log=log)
+
+
+def make_thr_run(method, label, curve_ylabel, curve_title):
+    def run(lib, ctx, prm):
+        gray = ctx["gray"]
+        out, T, hist, curve = run_global_threshold(lib, gray, method)
+        if prm["invert"]:
             out = 255 - out
-        st.session_state[f"{key}_res"] = dict(sig=sig, gray=gray, out=out, T=T, hist=hist,
-                                              curve=curve, label=label, w=w, h=h)
-
-    res = st.session_state.get(f"{key}_res")
-    if not res or res["sig"] != sig:
-        return
-
-    a, b = st.columns(2)
-    show(a, res["gray"], "Input (gray)")
-    show(b, res["out"], res["label"])
-
-    fg = int((res["out"] == 255).sum())
-    m1, m2 = st.columns(2)
-    m1.metric("Threshold T", res["T"])
-    m2.metric("White pixels", f"{100.0 * fg / (res['w'] * res['h']):.1f}%")
-
-    _plot_histogram(res["hist"], res["T"], log_scale)
-
-    # curve is all-NaN for the iterative method, so no curve plot is drawn for it
-    if not np.all(np.isnan(res["curve"])) and res["label"] == label:
-        _plot_curve(res["curve"], res["T"], curve_ylabel, curve_title)
+        plots = [("hist", hist, T, prm["log"])]
+        if not np.all(np.isnan(curve)):          # the iterative method has no curve
+            plots.append(("curve", curve, T, curve_ylabel, curve_title))
+        return dict(images=[(gray, "Input (gray)"), (out, label)],
+                    metrics=[("Threshold T", T),
+                             ("White pixels", f"{100.0 * (out == 255).mean():.1f}%")],
+                    plots=plots)
+    return run
 
 
 # ----------------------------------------------------------------------------
-# MY TAB 2: Otsu
+# Spectral (multi-level) thresholding
 # ----------------------------------------------------------------------------
-def render_otsu_tab(lib):
-    render_threshold_ui(
-        lib, key="otsu", title="Otsu Thresholding",
-        methods={"Otsu (max between-class variance)": M_OTSU},
-        curve_ylabel="Between-class variance \u03c3\u00b2_B(T)",
-        curve_title="Between-class variance (global, as a function of T)")
+def spectral_settings(p, ctx):
+    alg = st.selectbox("Algorithm", ["Multi-Otsu (max between-class variance)",
+                                     "Histogram modes (valleys between peaks)"], key=p + "alg")
+    method = 0 if alg.startswith("Multi-Otsu") else 1
+    n = st.slider("Number of classes (modes)", 3, 8, 3, key=p + "n")
+    smooth = 5
+    if method == 1:
+        smooth = st.slider("Histogram smoothing radius", 0, 20, 5, key=p + "sm")
+    log = st.checkbox("Log scale for histogram counts", False, key=p + "log")
+    return dict(method=method, n=n, smooth=smooth, log=log)
+
+
+def spectral_run(lib, ctx, prm):
+    gray, w, h = ctx["gray"], ctx["w"], ctx["h"]
+    r = run_spectral(lib, gray, prm["method"], prm["n"], prm["smooth"])
+    thr = r["thr"]
+    classes = len(thr) + 1
+    counts = np.bincount(r["labels"].reshape(-1), minlength=classes)
+    edges = [0] + [t + 1 for t in thr] + [256]
+    rows = [{"class": i, "gray range": f"{edges[i]} - {edges[i + 1] - 1}",
+             "mean gray": round(float(r["means"][i]), 1), "pixels": int(counts[i]),
+             "share %": round(100.0 * counts[i] / (w * h), 2)} for i in range(classes)]
+    warn = None
+    if classes < prm["n"]:
+        warn = (f"Only {classes} class(es) could be found (asked for {prm['n']}): the histogram has "
+                "fewer distinct modes. Try a smaller smoothing radius or Multi-Otsu.")
+    return dict(images=[(gray, "Input (gray)"),
+                        (r["out"], f"{classes} classes (evenly spaced grays)"),
+                        (colorize_labels(r["labels"]), "Classes (colors)")],
+                info=["**Thresholds:** " + (", ".join(str(t) for t in thr) if thr else "none")],
+                metrics=[("Separability \u03c3\u00b2_B / \u03c3\u00b2_T", f"{r['sep']:.3f}")],
+                table=rows, warning=warn,
+                plots=[("histmulti", r["hist"], thr, r["peaks"], prm["log"])])
 
 
 # ----------------------------------------------------------------------------
-# MY TAB 3: Optimal thresholding (iterative)
+# Local thresholding
 # ----------------------------------------------------------------------------
-def render_optimal_tab(lib):
-    render_threshold_ui(
-        lib, key="opt", title="Optimal Thresholding",
-        methods={"Iterative Optimal Thresholding": M_ITERATIVE},
-        curve_ylabel="", curve_title="")
+LOCAL_METHODS = {
+    "Block-wise Otsu (m x m sub-images)": 0,
+    "Block-wise iterative optimal (m x m sub-images)": 1,
+    "Adaptive mean (sliding window)": 2,
+    "Sauvola (sliding window)": 3,
+}
+
+
+def local_settings(p, ctx):
+    label = st.selectbox("Algorithm", list(LOCAL_METHODS.keys()), key=p + "alg")
+    method = LOCAL_METHODS[label]
+    interpolate, min_contrast, param = False, 0, 0.0
+    if method <= 1:
+        block = st.slider("Block size m (pixels)", 8, 256, 64, key=p + "block")
+        min_contrast = st.slider("Min block contrast (max - min); below it the global T is used",
+                                 0, 60, 15, key=p + "minc")
+        interpolate = st.checkbox("Bilinear interpolation of block thresholds", False, key=p + "interp")
+    else:
+        block = st.slider("Window size (pixels, odd)", 3, 255, 31, step=2, key=p + "win")
+        if method == 2:
+            param = st.slider("C  (T = local mean - C)", -30.0, 60.0, 10.0, key=p + "c")
+        else:
+            param = st.slider("k  (T = m (1 + k (s/128 - 1)))", 0.05, 1.0, 0.34, step=0.01, key=p + "k")
+    invert = st.checkbox("Invert result", False, key=p + "inv")
+    return dict(label=label, method=method, block=block, param=param,
+                interpolate=interpolate, min_contrast=min_contrast, invert=invert)
+
+
+def local_run(lib, ctx, prm):
+    gray = ctx["gray"]
+    out, tmap = run_local_threshold(lib, gray, prm["method"], prm["block"], prm["param"],
+                                    prm["interpolate"], prm["min_contrast"])
+    gout, gT, _, _ = run_global_threshold(lib, gray, M_OTSU)
+    if prm["invert"]:
+        out, gout = 255 - out, 255 - gout
+    return dict(images=[(gray, "Input (gray)"), (gout, f"Global Otsu (T = {gT})"),
+                        (out, prm["label"]), (tmap, "Threshold used per pixel")],
+                metrics=[("White (global)", f"{100.0 * (gout == 255).mean():.1f}%"),
+                         ("White (local)", f"{100.0 * (out == 255).mean():.1f}%")])
 
 
 # ----------------------------------------------------------------------------
-# Teammates' tabs (placeholders -- replace the body with your own code)
+# Agglomerative clustering
 # ----------------------------------------------------------------------------
-def render_agglomerative_tab(lib):
-    st.info("Agglomerative clustering -- teammate's part.")
+AGG_LINKAGES = {"Ward (least increase in variance)": 3, "Average": 2,
+                "Complete (max distance)": 1, "Single (min distance)": 0}
 
 
-def render_mean_shift_tab(lib):
-    st.info("Mean shift -- teammate's part.")
+def agg_settings(p, ctx):
+    link = st.selectbox("Linkage (cluster distance)", list(AGG_LINKAGES.keys()), key=p + "link")
+    stop = st.radio("Stop merging at", ["Number of clusters K", "Merge-distance threshold"], key=p + "stop")
+    if stop.startswith("Number"):
+        k = st.slider("K (clusters)", 2, 16, 4, key=p + "k")
+        dist_thr = 0.0
+    else:
+        k = 1
+        dist_thr = st.slider("Stop when the next merge distance exceeds", 1.0, 300.0, 30.0, key=p + "thr")
+    if ctx["as_gray"]:
+        levels = st.slider("Histogram bins = initial clusters", 16, 256, 256, key=p + "lvg")
+    else:
+        levels = st.slider("Histogram bins per channel (initial clusters)", 4, 32, 16, key=p + "lvc")
+    st.caption("Initial clusters = occupied cells of the colour histogram (max 1500), "
+               "since N x N pixel distances are not feasible.")
+    return dict(link=link, k=k, dist_thr=dist_thr, levels=levels)
+
+
+def agg_run(lib, ctx, prm):
+    img, w, h = ctx["img"], ctx["w"], ctx["h"]
+    out, labels, centers, counts, heights, info = run_agglomerative(
+        lib, img, prm["levels"], AGG_LINKAGES[prm["link"]], prm["k"], prm["dist_thr"])
+    n = len(counts)
+    rows = [{"cluster": j, "center": ", ".join(f"{v:.1f}" for v in centers[j]),
+             "pixels": int(counts[j]), "share %": round(100.0 * counts[j] / (w * h), 2)}
+            for j in range(n)]
+    plots = [("merge", heights, int(info[0]), n)] if len(heights) else []
+    return dict(images=[(img, "Input"), (out, f"Agglomerative ({prm['link'].split(' (')[0]}, {n} clusters)")],
+                info=[f"**Initial clusters:** {int(info[0])} ({int(info[1])} bins)  |  "
+                      f"**Merges:** {int(info[3])}  |  **Final clusters:** {n}"],
+                table=rows, plots=plots)
 
 
 # ----------------------------------------------------------------------------
-# Main
+# Mean shift
+# ----------------------------------------------------------------------------
+def ms_settings(p, ctx):
+    max_side = st.slider("Max image side (pixels, speed)", 64, 512, 160, step=16, key=p + "side")
+    hs = st.slider("Spatial bandwidth hs (pixels)", 2, 30, 8, key=p + "hs")
+    hr = st.slider("Range bandwidth hr (color distance)", 5.0, 100.0, 25.0, key=p + "hr")
+    kernel = st.selectbox("Kernel", ["Flat (uniform)", "Gaussian-weighted"], key=p + "kernel")
+    max_iter = st.slider("Max iterations", 5, 50, 20, key=p + "iter")
+    eps = st.slider("Convergence eps", 0.05, 2.0, 0.5, step=0.05, key=p + "eps")
+    merge_frac = st.slider("Fuse regions closer than hr x", 0.1, 1.0, 0.5, step=0.05, key=p + "merge")
+    min_size = st.slider("Min region size (pixels)", 0, 300, 20, key=p + "min")
+    f = min(1.0, max_side / max(ctx["w"], ctx["h"]))
+    npx = int(round(ctx["w"] * f)) * int(round(ctx["h"] * f))
+    st.caption(f"Works on a {int(round(ctx['w'] * f))} x {int(round(ctx['h'] * f))} px copy; "
+               f"~{npx * 3.14 * hs * hs * 8 / 1e6:.0f} M window operations (8 iterations assumed).")
+    return dict(max_side=max_side, hs=hs, hr=hr, kernel=kernel, max_iter=max_iter, eps=eps,
+                merge_frac=merge_frac, min_size=min_size)
+
+
+def ms_run(lib, ctx, prm):
+    small = resize_to_max_side(lib, ctx["img"], prm["max_side"])
+    filt, out, labels, n, avg_it = run_mean_shift(
+        lib, small, prm["hs"], prm["hr"], 1 if prm["kernel"].startswith("Gauss") else 0,
+        prm["max_iter"], prm["eps"], prm["merge_frac"], prm["min_size"])
+    return dict(images=[(small, "Input (resized)"), (filt, "After mean-shift filtering"),
+                        (out, f"Segmentation ({n} regions)"),
+                        (boundaries_overlay(out, labels), "Region boundaries (red)")],
+                info=[f"**Regions:** {n}  |  **Average iterations per pixel:** {avg_it:.1f}"])
+
+
+# ----------------------------------------------------------------------------
+# Method registry:  name -> (id, settings, run)
+# ----------------------------------------------------------------------------
+METHODS = {
+    "K-Means": ("km", kmeans_settings, kmeans_run),
+    "Region Growing": ("rg", rg_settings, rg_run),
+    "Otsu": ("otsu", thr_settings, make_thr_run(
+        M_OTSU, "Otsu (max between-class variance)",
+        "Between-class variance \u03c3\u00b2_B(T)",
+        "Between-class variance (global, as a function of T)")),
+    "Optimal Thresholding (iterative)": ("opt", thr_settings, make_thr_run(
+        M_ITERATIVE, "Iterative Optimal Thresholding", "", "")),
+    "Spectral Thresholding (multi-level)": ("spec", spectral_settings, spectral_run),
+    "Local Thresholding": ("loc", local_settings, local_run),
+    "Agglomerative": ("agg", agg_settings, agg_run),
+    "Mean Shift": ("ms", ms_settings, ms_run),
+}
+_LIB = {}
+
+
+def lib_ref():
+    """The loaded engine (settings() functions that need it, e.g. automatic seeds)."""
+    return _LIB["lib"]
+
+
+# ----------------------------------------------------------------------------
+# Main: sidebar = image (uploaded once) + method(s) + settings, main area = results
 # ----------------------------------------------------------------------------
 def main():
-    st.set_page_config(page_title="Project 4 - Segmentation", layout="wide")
+    st.set_page_config(page_title="Project 4 - Segmentation", layout="wide",
+                       initial_sidebar_state="expanded")
     st.title("Project 4 - Unsupervised Segmentation")
 
     lib = load_engine()
@@ -440,19 +759,82 @@ def main():
         st.error("engine.dll not found next to app.py. Compile engine.cpp first:\n\n"
                  "`g++ -O2 -shared -static -o engine.dll engine.cpp`")
         st.stop()
+    _LIB["lib"] = lib
 
-    t1, t2, t3, t4, t5 = st.tabs(["K-Means & Region Growing", "Otsu", "Optimal Thresholding",
-                                  "Agglomerative", "Mean Shift"])
-    with t1:
-        render_kmeans_region_growing_tab(lib)
-    with t2:
-        render_otsu_tab(lib)
-    with t3:
-        render_optimal_tab(lib)
-    with t4:
-        render_agglomerative_tab(lib)
-    with t5:
-        render_mean_shift_tab(lib)
+    with st.sidebar:
+        st.header("1. Image")
+        up = st.file_uploader("Upload once (gray / color)", type=IMG_TYPES, key="main_upload")
+    if up is None:
+        st.info("Upload an image from the sidebar to start.")
+        return
+
+    sig = _sig(up)
+    rgb = np.array(Image.open(up).convert("RGB"), dtype=np.uint8)
+    gray = to_gray(lib, rgb)
+    h, w = gray.shape
+
+    names = list(METHODS.keys())
+    with st.sidebar:
+        st.caption(f"{w} x {h} px")
+        as_gray = st.radio("Treat image as", ["Color (RGB)", "Grayscale"], horizontal=True,
+                           key="img_mode") == "Grayscale"
+        st.caption("Thresholding methods always work on the grayscale image.")
+        st.divider()
+
+        st.header("2. Method & settings")
+        compare = st.checkbox("Compare two methods side by side", False, key="compare")
+        slots = ["a", "b"] if compare else ["a"]
+        ctx = dict(sig=sig, gray=gray, img=gray if as_gray else rgb, as_gray=as_gray, w=w, h=h)
+
+        chosen = {}
+        for slot in slots:
+            title = {"a": "Method A", "b": "Method B"}[slot] if compare else "Method"
+            box = st.expander(title, expanded=True) if compare else st.container()
+            with box:
+                default = 0 if slot == "a" else names.index("Agglomerative")
+                name = st.selectbox(title, names, index=default, key=f"{slot}_method")
+                mid, settings_fn, _ = METHODS[name]
+                prm = settings_fn(f"{slot}_{mid}_", ctx)
+            chosen[slot] = (name, prm)
+
+        run = st.button("Run", type="primary", key="run_btn")
+
+    def current_key(slot):
+        name, prm = chosen[slot]
+        return (sig, as_gray, name, repr(prm))
+
+    if run:
+        for slot in slots:
+            name, prm = chosen[slot]
+            run_fn = METHODS[name][2]
+            try:
+                with st.spinner(f"Running {name}..."):
+                    res = run_fn(lib, ctx, prm)
+            except Exception as e:
+                st.error(f"{name}: {e}")
+                st.session_state.pop(f"res_{slot}", None)
+                continue
+            st.session_state[f"res_{slot}"] = dict(sig=sig, name=name, key=current_key(slot), res=res)
+
+    def show_slot(slot):
+        saved = st.session_state.get(f"res_{slot}")
+        if not saved or saved["sig"] != sig:
+            st.info("Choose the settings in the sidebar, then press Run.")
+            return
+        prefix = {"a": "A - ", "b": "B - "}[slot] if compare else ""
+        st.subheader(prefix + saved["name"])
+        if saved["key"] != current_key(slot):
+            st.caption("Settings changed since this result was computed - press Run to update.")
+        display_result(saved["res"], compact=compare)
+
+    if compare:
+        col_a, col_b = st.columns(2)
+        with col_a:
+            show_slot("a")
+        with col_b:
+            show_slot("b")
+    else:
+        show_slot("a")
 
 
 main()
