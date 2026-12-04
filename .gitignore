@@ -1,8 +1,0 @@
-# Track only the project sources: ignore everything...
-*
-
-# ...except these files
-!.gitignore
-!README.md
-!engine.cpp
-!app.py
