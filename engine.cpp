@@ -387,14 +387,17 @@ API int histogram_peak_seeds(const uint8_t* img, int w, int h, int ch, int n,
 
 // ===========================================================================
 // THRESHOLDING  (input: 8-bit gray image; output: binary 0 / 255)
-//   pixel > T  -> 255 (foreground),  pixel <= T -> 0 (background)
+//   Otsu / local / spectral : pixel > T  -> 255 (foreground),  pixel <= T -> 0
+//   global Optimal (method 1): pixel >= T -> 255 (foreground),  pixel <  T -> 0
 //
 // method ids:
 //   0 = Otsu                       (maximise between-class variance)
-//   1 = Iterative optimal          (T0 = (Imin + Imax) / 2,
-//                                   L = {I <= T}, H = {I > T},
-//                                   T_new = (mean(L) + mean(H)) / 2,
+//   1 = Global iterative optimal   (see thr_optimal_global:
+//                                   T0 from the 4 corner pixels (background) vs the rest,
+//                                   G1 = {I < T}, G2 = {I >= T}, T_new = (mean(G1)+mean(G2))/2,
 //                                   repeat until |T_new - T_old| < eps)
+//   thr_iterative() (T0 = (Imin+Imax)/2, I <= T) is kept ONLY for block-wise local
+//   thresholding, where a block has no meaningful "corners = background" assumption.
 // ===========================================================================
 static const double NANV = std::numeric_limits<double>::quiet_NaN();
 
@@ -443,8 +446,83 @@ static int thr_iterative(const long* hist, long N) {
     return r < 0 ? 0 : (r > 255 ? 255 : r);
 }
 
+// ---- Global optimal (iterative) threshold ----------------------------------
+//   1. Initial segmentation: the 4 corner pixels = background, all the rest = object
+//        muB = (sum of the 4 corners) / 4
+//        muO = (total sum - corner sum) / (N - 4)
+//        T0  = (muB + muO) / 2
+//   2. Divide the image into  G1 = { I <  T }  and  G2 = { I >= T }
+//   3. muB = mean(G1),  muO = mean(G2),   T_new = (muB + muO) / 2
+//   4. repeat 2-3 until |T_new - T| < eps
+// The group means are computed on the 256-bin histogram (identical to looping over
+// every pixel, but O(256) instead of O(N) per iteration).
+//
+// Small / degenerate images: the corner set is built from the DISTINCT corner indices
+// (a 1xN, Nx1 or 1x1 image has duplicated corners).  The "background" is the set of
+// distinct corners, the "object" is everything else; if the object set is empty
+// (image with <= 4 pixels, all of them corners) or the initial threshold cannot split
+// the data, the algorithm falls back to the global mean as T0.
+//
+// Returns the integer threshold Ti = ceil(T) so that  (I >= T) == (I >= Ti)  for
+// integer gray levels.  The binary image is then out = gray >= Ti ? 255 : 0.
+// trace (optional): receives T0, then every updated T (max `trace_cap` values);
+//                   *trace_n = number of values written.
+static int thr_optimal_global(const uint8_t* gray, int w, int h, const long* hist, long N,
+    double* trace = nullptr, int trace_cap = 0, int* trace_n = nullptr) {
+    double totalSum = 0.0;
+    for (int i = 0; i < 256; ++i) totalSum += (double)i * (double)hist[i];
+
+    // ---- distinct corner pixels ----
+    long idx[4] = { 0, (long)w - 1, (long)(h - 1) * w, N - 1 };
+    long uniq[4];
+    int nc = 0;
+    for (int k = 0; k < 4; ++k) {
+        bool dup = false;
+        for (int j = 0; j < nc; ++j) if (uniq[j] == idx[k]) { dup = true; break; }
+        if (!dup) uniq[nc++] = idx[k];
+    }
+    double cornerSum = 0.0;
+    for (int j = 0; j < nc; ++j) cornerSum += (double)gray[uniq[j]];
+
+    // ---- initial threshold from the corner assumption ----
+    double T;
+    long nObj = N - nc;
+    if (nObj > 0) {
+        double muB = cornerSum / (double)nc;                    // = cornerSum / 4 for a normal image
+        double muO = (totalSum - cornerSum) / (double)nObj;     // = (total - corners) / (N - 4)
+        T = 0.5 * (muB + muO);
+    }
+    else {
+        T = totalSum / (double)N;                               // nothing but corners: use the mean
+    }
+    int n_tr = 0;
+    if (trace && n_tr < trace_cap) trace[n_tr++] = T;
+
+    // ---- iterate:  G1 = {I < T},  G2 = {I >= T} ----
+    const double EPS = 1e-3;
+    for (int iter = 0; iter < 256; ++iter) {
+        int ti = (int)std::ceil(T);              // I < T  <=>  I < ceil(T)  (I integer)
+        if (ti < 0) ti = 0;
+        if (ti > 256) ti = 256;
+        double n1 = 0.0, s1 = 0.0, n2 = 0.0, s2 = 0.0;
+        for (int i = 0; i < 256; ++i) {
+            if (i < ti) { n1 += (double)hist[i]; s1 += (double)i * (double)hist[i]; }
+            else { n2 += (double)hist[i]; s2 += (double)i * (double)hist[i]; }
+        }
+        if (n1 <= 0.0 || n2 <= 0.0) break;       // empty group (flat image / T outside the data): keep T
+        double nT = 0.5 * (s1 / n1 + s2 / n2);   // (mu_G1 + mu_G2) / 2
+        bool done = std::fabs(nT - T) < EPS;
+        T = nT;
+        if (trace && n_tr < trace_cap) trace[n_tr++] = T;
+        if (done) break;
+    }
+    if (trace_n) *trace_n = n_tr;
+    double c = std::ceil(T);
+    return c < 0.0 ? 0 : (c > 255.0 ? 255 : (int)c);
+}
+
 static int thr_dispatch(int method, const long* hist, long N, double* curve) {
-    if (method == 1) return thr_iterative(hist, N);
+    (void)method;                      // global method 1 is handled by thr_optimal_global()
     return thr_otsu(hist, N, curve);
 }
 
@@ -461,7 +539,13 @@ API int global_threshold(const uint8_t* gray, int w, int h, int method,
     for (long i = 0; i < N; ++i) hist[gray[i]]++;
     if (hist_out) for (int i = 0; i < 256; ++i) hist_out[i] = (int32_t)hist[i];
     if (curve_out) for (int i = 0; i < 256; ++i) curve_out[i] = NANV;
-    int T = thr_dispatch(method, hist, N, curve_out);
+    if (method == 1) {
+        // Global optimal threshold; binary convention: I >= T -> 255
+        int Ti = thr_optimal_global(gray, w, h, hist, N);     // Ti = ceil(T)
+        for (long i = 0; i < N; ++i) out[i] = gray[i] >= Ti ? 255 : 0;
+        return Ti;
+    }
+    int T = thr_dispatch(method, hist, N, curve_out);            // Otsu: unchanged, pixel > T
     for (long i = 0; i < N; ++i) out[i] = gray[i] > T ? 255 : 0;
     return T;
 }
