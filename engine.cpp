@@ -854,13 +854,48 @@ API int local_threshold(const uint8_t* gray, int w, int h, int method, int block
 // one weighted point (count = pixels in it, centre = their mean colour).
 // If more than 1500 cells are occupied, `levels` is reduced automatically.
 //
-// linkage 0 = single (min), 1 = complete (max), 2 = average (UPGMA),
-//         3 = Ward (merge that increases the total within-cluster variance least)
-// Distances are updated with the Lance-Williams formulas; the nearest
-// neighbour of every cluster is cached so a run is ~O(M^2).
+// linkage (lecture: the ways to measure the distance between two clusters)
+//   0 = single   (minimum distance between their points)
+//   1 = complete (maximum distance between their points)
+//   2 = average  (mean distance over all point pairs, weighted by counts = UPGMA)
+//   3 = Ward     (merge that increases the total within-cluster variance least)
+//   4 = centroid ("distance between means": distance between the cluster means)
+// Distances are updated with the Lance-Williams formulas (merge i and j into i+j,
+// ni, nj, nk = pixel counts):
+//   single   : d(k,i+j) = min(d(k,i), d(k,j))
+//   complete : d(k,i+j) = max(d(k,i), d(k,j))
+//   average  : d(k,i+j) = (ni d(k,i) + nj d(k,j)) / (ni+nj)
+//   Ward     : D = delta (increase of the SSE); delta(k,i+j) =
+//              ((ni+nk) delta(k,i) + (nj+nk) delta(k,j) - nk delta(i,j)) / (ni+nj+nk)
+//   centroid : exact only on SQUARED distances, so D stores d2 = |mean_a - mean_b|^2:
+//              d2(k,i+j) = ni/(ni+nj) d2(k,i) + nj/(ni+nj) d2(k,j)
+//                          - ni nj/(ni+nj)^2 d2(i,j)
+// The nearest neighbour of every cluster is cached so a run is ~O(M^2).
+//
+// Merge height (what heights_out and the dist_thr test use):
+//   single / complete / average : the cluster distance itself (colour units)
+//   Ward     : sqrt(2*delta/N) = rise of the RMS colour error
+//   centroid : sqrt(d2) = distance between the two means (colour units)
+//
+// Inversions: single / complete / average / Ward are monotonic (every merge
+// happens at a height >= the previous one), so the merge heights form an
+// ultrametric and the dendrogram is a proper hierarchy.  Centroid linkage is NOT
+// monotonic: after i and j merge, the new mean can be CLOSER to a third cluster k
+// than i and j were to each other (e.g. three colours at the corners of an
+// equilateral triangle of side s: the first merge is at s, the next one at
+// s*sqrt(3)/2 < s).  The dendrogram then has "inversions".  (With 1-D gray values
+// this cannot happen: the merged mean lies between i and j, so it is never closer
+// to an outside cluster than the nearer of i, j; inversions need colour images.)
 //
 // stop: n_clusters (if dist_thr <= 0)  or  merge height > dist_thr (if dist_thr > 0)
-// heights_out : double[1500]  merge heights in merge order (Ward: sqrt(2*delta/N) = rise of the RMS colour error)
+//   Every step merges the current GLOBAL closest pair, and we stop at the first
+//   merge whose height exceeds dist_thr.  For monotonic linkages that means no
+//   remaining pair is below the threshold.  With centroid linkage a merge below
+//   the threshold could in principle have come later (after an inversion); we
+//   still stop at the first one above it -- acceptable and expected, the cut is
+//   "merge while the closest pair is within dist_thr".
+// heights_out : double[1500]  merge heights in merge order (see "Merge height" above;
+//               for centroid linkage they are not necessarily increasing)
 // info_out    : int32[4]  { initial clusters, bins/channel used, final clusters, merges }
 // centers_out : float[1500*ch], counts_out : int32[1500]   (sorted by brightness)
 // Returns the final number of clusters, or <0 on error.
@@ -871,7 +906,7 @@ API int agglomerative_segment(const uint8_t* img, int w, int h, int ch, int leve
     int32_t* counts_out, double* heights_out, int32_t* info_out) {
     const int MAXM = 1500;
     long N = (long)w * h;
-    if (!img || !out || w <= 0 || h <= 0 || (ch != 1 && ch != 3) || linkage < 0 || linkage > 3)
+    if (!img || !out || w <= 0 || h <= 0 || (ch != 1 && ch != 3) || linkage < 0 || linkage > 4)
         return -1;
     int maxLevels = (ch == 1) ? 256 : 32;
     if (levels < 2) levels = 2;
@@ -923,10 +958,25 @@ API int agglomerative_segment(const uint8_t* img, int w, int h, int ch, int leve
                 d2 += d * d;
             }
             double d = (linkage == 3) ? cnt[i] * cnt[j] / (cnt[i] + cnt[j]) * d2   // Ward delta
+                : (linkage == 4) ? d2                                            // centroid: squared
                 : std::sqrt(d2);
             D[(size_t)i * M + j] = D[(size_t)j * M + i] = d;
         }
 
+    // ---- nearest-neighbour cache ----
+    // Invariant (before every step): for every active k,
+    //     nnd[k] = min over ALL active j != k of D[k][j],   nn[k] = that j.
+    // rescan() scans the whole row (not only j > k) and nothing assumes that
+    // distances only grow, so the cache does not rely on monotonicity / the
+    // "reducibility" property.  After merging bj into bi only row/column bi
+    // changes and bj disappears; every other D[k][j] is untouched.  For an active k:
+    //   - nn[k] was bi or bj: its minimum may have moved anywhere -> full rescan(k);
+    //   - otherwise nn[k] is still active and D[k][nn[k]] is unchanged, so it is
+    //     still the minimum over the unchanged entries; the only new candidate
+    //     is the new D[k][bi], which may be SMALLER than before (centroid linkage:
+    //     the merged mean can move towards k) -> compare it and take it if smaller.
+    // So the invariant holds again, and min_k nnd[k] is the EXACT global closest
+    // pair at every step, also for the non-monotonic centroid linkage.
     vector<char> act((size_t)M, 1);
     vector<int> nn((size_t)M, -1), rep((size_t)M);
     vector<double> nnd((size_t)M, INF);
@@ -948,8 +998,10 @@ API int agglomerative_segment(const uint8_t* img, int w, int h, int ch, int leve
         for (int i = 0; i < M; ++i) if (act[i] && nn[i] >= 0 && nnd[i] < bd) { bd = nnd[i]; bi = i; }
         if (bi < 0) break;
         int bj = nn[bi];
-        double height = (linkage == 3) ? std::sqrt(2.0 * bd / (double)N) : bd;
-        if (dist_thr > 0.0 && height > dist_thr) break;
+        double height = (linkage == 3) ? std::sqrt(2.0 * bd / (double)N)
+            : (linkage == 4) ? std::sqrt(bd)                   // centroid: D holds d2
+            : bd;
+        if (dist_thr > 0.0 && height > dist_thr) break;        // first merge above the threshold
 
         double ni = cnt[bi], nj = cnt[bj];
         for (int k = 0; k < M; ++k) {                      // Lance-Williams update
@@ -959,7 +1011,13 @@ API int agglomerative_segment(const uint8_t* img, int w, int h, int ch, int leve
             case 0:  nd = std::min(dik, djk); break;
             case 1:  nd = std::max(dik, djk); break;
             case 2:  nd = (ni * dik + nj * djk) / (ni + nj); break;
-            default: nd = ((ni + nk) * dik + (nj + nk) * djk - nk * bd) / (ni + nj + nk); break;
+            case 3:  nd = ((ni + nk) * dik + (nj + nk) * djk - nk * bd) / (ni + nj + nk); break;
+            default: {                                      // centroid, on squared distances
+                double nij = ni + nj;
+                nd = (ni * dik + nj * djk) / nij - ni * nj / (nij * nij) * bd;
+                if (nd < 0.0) nd = 0.0;                     // rounding: a squared distance is >= 0
+                break;
+            }
             }
             D[(size_t)bi * M + k] = D[(size_t)k * M + bi] = nd;
         }

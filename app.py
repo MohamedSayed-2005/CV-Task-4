@@ -438,8 +438,19 @@ def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
     _show_chart(layers.properties(height=height, title=title))
 
 
+def has_inversion(heights, rel_tol=1e-9):
+    """True if some merge happened at a smaller height than the previous merge.
+    (rel_tol ignores floating-point noise of the Lance-Williams updates.)"""
+    h = np.asarray(heights, dtype=np.float64)
+    if len(h) < 2:
+        return False
+    tol = rel_tol * np.maximum(1.0, np.abs(h[:-1]))
+    return bool(np.any(h[1:] < h[:-1] - tol))
+
+
 def _plot_merge_heights(heights, m_init, n_final):
-    """Merge height vs. number of clusters left (the top of the dendrogram)."""
+    """Merge height vs. number of clusters left (the top of the dendrogram).
+    The heights are NOT assumed to increase (centroid linkage can have inversions)."""
     import altair as alt
     import pandas as pd
     left = m_init - 1 - np.arange(len(heights))
@@ -455,6 +466,9 @@ def _plot_merge_heights(heights, m_init, n_final):
         tooltip=["clusters", "height"])
     rule = alt.Chart(pd.DataFrame({"n": [n_final]})).mark_rule(color="red", strokeWidth=3).encode(x="n:Q")
     _show_chart((line + rule).properties(height=350, title="Dendrogram top: merge distance (red = chosen cut)"))
+    if has_inversion(heights):
+        st.caption("Centroid linkage can merge at a smaller distance than a previous merge "
+                   "(inversion), so the curve isn't monotonic.")
 
 
 # ----------------------------------------------------------------------------
@@ -472,6 +486,40 @@ def _plot_merge_heights(heights, m_init, n_final):
 #   and every method reads it from ctx.
 # ----------------------------------------------------------------------------
 IMG_TYPES = ["png", "jpg", "jpeg", "bmp", "tif", "tiff"]
+
+
+# ----------------------------------------------------------------------------
+# Keeping the settings alive
+#   Streamlit deletes the value of a widget that is not drawn in a run. That happens
+#   when the image is swapped (there is a run with an empty uploader, where main()
+#   stops before the settings), when "Compare" is switched off (slot B is not drawn)
+#   and when a slot's method changes (the old method's widgets are not drawn).
+#   New Streamlit: persist_state="page" keeps the value of a hidden widget.
+#   Old Streamlit: re-assign the settings keys at the top of every run (documented
+#   trick: the value then belongs to the script, not to the widget, and survives).
+# ----------------------------------------------------------------------------
+def _supports_persist_state():
+    import inspect
+    try:
+        return "persist_state" in inspect.signature(st.slider).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+KEEP = {"persist_state": "page"} if _supports_persist_state() else {}
+
+
+def _is_settings_key(k):
+    """Keys of the sidebar settings widgets (not the uploader, the Run button or results)."""
+    return k in ("img_mode", "compare") or k.startswith(("a_", "b_"))
+
+
+def keep_settings_alive():
+    if KEEP:
+        return                  # widgets keep their own state (persist_state)
+    for k in list(st.session_state.keys()):
+        if _is_settings_key(k):
+            st.session_state[k] = st.session_state[k]
 
 
 def _sig(up):
@@ -521,11 +569,11 @@ def display_result(res, compact):
 # K-Means
 # ----------------------------------------------------------------------------
 def kmeans_settings(p, ctx):
-    k = st.slider("K (clusters)", 2, 16, 4, key=p + "k")
-    init = st.selectbox("Initialization", ["Random", "K-Means++"], key=p + "init")
-    restarts = st.slider("Restarts", 1, 10, 3, key=p + "rs")
-    max_iter = st.slider("Max iterations", 5, 300, 100, key=p + "it")
-    seed = st.number_input("Random seed", 0, 2**31 - 1, 42, key=p + "seed")
+    k = st.slider("K (clusters)", 2, 16, 4, key=p + "k", **KEEP)
+    init = st.selectbox("Initialization", ["Random", "K-Means++"], key=p + "init", **KEEP)
+    restarts = st.slider("Restarts", 1, 10, 3, key=p + "rs", **KEEP)
+    max_iter = st.slider("Max iterations", 5, 300, 100, key=p + "it", **KEEP)
+    seed = st.number_input("Random seed", 0, 2**31 - 1, 42, key=p + "seed", **KEEP)
     return dict(k=k, init=init, restarts=restarts, max_iter=max_iter, seed=int(seed))
 
 
@@ -548,23 +596,23 @@ def kmeans_run(lib, ctx, prm):
 def rg_settings(p, ctx):
     img, w, h = ctx["img"], ctx["w"], ctx["h"]
     seed_mode = st.radio("Seed selection", ["Manual (x, y)", "Brightest pixel(s)", "Histogram peaks"],
-                         key=p + "sm")
+                         key=p + "sm", **KEEP)
     if seed_mode == "Manual (x, y)":
         txt = st.text_area("Seeds: one 'x,y' per line or separated by ';'", f"{w // 2},{h // 2}",
-                           key=p + f"txt{w}x{h}")
+                           key=p + f"txt{w}x{h}", **KEEP)
         try:
             seeds = parse_seeds(txt, w, h) if txt.strip() else []
         except ValueError:
             seeds = []
             st.warning("Could not read the seeds. Use the format x,y")
     else:
-        n = st.slider("Number of seeds", 1, 8, 2, key=p + "n")
+        n = st.slider("Number of seeds", 1, 8, 2, key=p + "n", **KEEP)
         gap = st.slider("Min spacing (pixels)" if seed_mode == "Brightest pixel(s)"
-                        else "Min gray-level gap between peaks", 1, 100, 20, key=p + "gap")
+                        else "Min gray-level gap between peaks", 1, 100, 20, key=p + "gap", **KEEP)
         seeds = auto_seeds(lib_ref(), img, seed_mode, n, gap)
     thr_max = 255.0 if ctx["as_gray"] else 441.0
     thr = st.slider("Threshold (distance to region mean)", 1.0, thr_max, 25.0,
-                    key=p + ("thg" if ctx["as_gray"] else "thc"))
+                    key=p + ("thg" if ctx["as_gray"] else "thc"), **KEEP)
     st.caption("Seeds: " + (", ".join(f"({x},{y})" for x, y in seeds) if seeds else "none"))
     return dict(seeds=seeds, thr=thr)
 
@@ -588,8 +636,8 @@ def rg_run(lib, ctx, prm):
 # Otsu / Optimal (global thresholding)
 # ----------------------------------------------------------------------------
 def thr_settings(p, ctx):
-    invert = st.checkbox("Invert result", False, key=p + "inv")
-    log = st.checkbox("Log scale for histogram counts", False, key=p + "log")
+    invert = st.checkbox("Invert result", False, key=p + "inv", **KEEP)
+    log = st.checkbox("Log scale for histogram counts", False, key=p + "log", **KEEP)
     return dict(invert=invert, log=log)
 
 
@@ -614,13 +662,13 @@ def make_thr_run(method, label, curve_ylabel, curve_title):
 # ----------------------------------------------------------------------------
 def spectral_settings(p, ctx):
     alg = st.selectbox("Algorithm", ["Multi-Otsu (max between-class variance)",
-                                     "Histogram modes (valleys between peaks)"], key=p + "alg")
+                                     "Histogram modes (valleys between peaks)"], key=p + "alg", **KEEP)
     method = 0 if alg.startswith("Multi-Otsu") else 1
-    n = st.slider("Number of classes (modes)", 3, 8, 3, key=p + "n")
+    n = st.slider("Number of classes (modes)", 3, 8, 3, key=p + "n", **KEEP)
     smooth = 5
     if method == 1:
-        smooth = st.slider("Histogram smoothing radius", 0, 20, 5, key=p + "sm")
-    log = st.checkbox("Log scale for histogram counts", False, key=p + "log")
+        smooth = st.slider("Histogram smoothing radius", 0, 20, 5, key=p + "sm", **KEEP)
+    log = st.checkbox("Log scale for histogram counts", False, key=p + "log", **KEEP)
     return dict(method=method, n=n, smooth=smooth, log=log)
 
 
@@ -659,21 +707,21 @@ LOCAL_METHODS = {
 
 
 def local_settings(p, ctx):
-    label = st.selectbox("Algorithm", list(LOCAL_METHODS.keys()), key=p + "alg")
+    label = st.selectbox("Algorithm", list(LOCAL_METHODS.keys()), key=p + "alg", **KEEP)
     method = LOCAL_METHODS[label]
     interpolate, min_contrast, param = False, 0, 0.0
     if method <= 1:
-        block = st.slider("Block size m (pixels)", 8, 256, 64, key=p + "block")
+        block = st.slider("Block size m (pixels)", 8, 256, 64, key=p + "block", **KEEP)
         min_contrast = st.slider("Min block contrast (max - min); below it the global T is used",
-                                 0, 60, 15, key=p + "minc")
-        interpolate = st.checkbox("Bilinear interpolation of block thresholds", False, key=p + "interp")
+                                 0, 60, 15, key=p + "minc", **KEEP)
+        interpolate = st.checkbox("Bilinear interpolation of block thresholds", False, key=p + "interp", **KEEP)
     else:
-        block = st.slider("Window size (pixels, odd)", 3, 255, 31, step=2, key=p + "win")
+        block = st.slider("Window size (pixels, odd)", 3, 255, 31, step=2, key=p + "win", **KEEP)
         if method == 2:
-            param = st.slider("C  (T = local mean - C)", -30.0, 60.0, 10.0, key=p + "c")
+            param = st.slider("C  (T = local mean - C)", -30.0, 60.0, 10.0, key=p + "c", **KEEP)
         else:
-            param = st.slider("k  (T = m (1 + k (s/128 - 1)))", 0.05, 1.0, 0.34, step=0.01, key=p + "k")
-    invert = st.checkbox("Invert result", False, key=p + "inv")
+            param = st.slider("k  (T = m (1 + k (s/128 - 1)))", 0.05, 1.0, 0.34, step=0.01, key=p + "k", **KEEP)
+    invert = st.checkbox("Invert result", False, key=p + "inv", **KEEP)
     return dict(label=label, method=method, block=block, param=param,
                 interpolate=interpolate, min_contrast=min_contrast, invert=invert)
 
@@ -694,23 +742,24 @@ def local_run(lib, ctx, prm):
 # ----------------------------------------------------------------------------
 # Agglomerative clustering
 # ----------------------------------------------------------------------------
-AGG_LINKAGES = {"Ward (least increase in variance)": 3, "Average": 2,
-                "Complete (max distance)": 1, "Single (min distance)": 0}
+AGG_LINKAGES = {"Average": 2, "Ward (least increase in variance)": 3,
+                "Complete (max distance)": 1, "Single (min distance)": 0,
+                "Centroid (distance between means)": 4}          # first entry = default
 
 
 def agg_settings(p, ctx):
-    link = st.selectbox("Linkage (cluster distance)", list(AGG_LINKAGES.keys()), key=p + "link")
-    stop = st.radio("Stop merging at", ["Number of clusters K", "Merge-distance threshold"], key=p + "stop")
+    link = st.selectbox("Linkage (cluster distance)", list(AGG_LINKAGES.keys()), key=p + "link", **KEEP)
+    stop = st.radio("Stop merging at", ["Number of clusters K", "Merge-distance threshold"], key=p + "stop", **KEEP)
     if stop.startswith("Number"):
-        k = st.slider("K (clusters)", 2, 16, 4, key=p + "k")
+        k = st.slider("K (clusters)", 2, 16, 4, key=p + "k", **KEEP)
         dist_thr = 0.0
     else:
         k = 1
-        dist_thr = st.slider("Stop when the next merge distance exceeds", 1.0, 300.0, 30.0, key=p + "thr")
+        dist_thr = st.slider("Stop when the next merge distance exceeds", 1.0, 300.0, 30.0, key=p + "thr", **KEEP)
     if ctx["as_gray"]:
-        levels = st.slider("Histogram bins = initial clusters", 16, 256, 256, key=p + "lvg")
+        levels = st.slider("Histogram bins = initial clusters", 16, 256, 256, key=p + "lvg", **KEEP)
     else:
-        levels = st.slider("Histogram bins per channel (initial clusters)", 4, 32, 16, key=p + "lvc")
+        levels = st.slider("Histogram bins per channel (initial clusters)", 4, 32, 16, key=p + "lvc", **KEEP)
     st.caption("Initial clusters = occupied cells of the colour histogram (max 1500), "
                "since N x N pixel distances are not feasible.")
     return dict(link=link, k=k, dist_thr=dist_thr, levels=levels)
@@ -735,14 +784,14 @@ def agg_run(lib, ctx, prm):
 # Mean shift
 # ----------------------------------------------------------------------------
 def ms_settings(p, ctx):
-    max_side = st.slider("Max image side (pixels, speed)", 64, 512, 160, step=16, key=p + "side")
-    hs = st.slider("Spatial bandwidth hs (pixels)", 2, 30, 8, key=p + "hs")
-    hr = st.slider("Range bandwidth hr (color distance)", 5.0, 100.0, 25.0, key=p + "hr")
-    kernel = st.selectbox("Kernel", ["Flat (uniform)", "Gaussian-weighted"], key=p + "kernel")
-    max_iter = st.slider("Max iterations", 5, 50, 20, key=p + "iter")
-    eps = st.slider("Convergence eps", 0.05, 2.0, 0.5, step=0.05, key=p + "eps")
-    merge_frac = st.slider("Fuse regions closer than hr x", 0.1, 1.0, 0.5, step=0.05, key=p + "merge")
-    min_size = st.slider("Min region size (pixels)", 0, 300, 20, key=p + "min")
+    max_side = st.slider("Max image side (pixels, speed)", 64, 512, 160, step=16, key=p + "side", **KEEP)
+    hs = st.slider("Spatial bandwidth hs (pixels)", 2, 30, 8, key=p + "hs", **KEEP)
+    hr = st.slider("Range bandwidth hr (color distance)", 5.0, 100.0, 25.0, key=p + "hr", **KEEP)
+    kernel = st.selectbox("Kernel", ["Flat (uniform)", "Gaussian-weighted"], key=p + "kernel", **KEEP)
+    max_iter = st.slider("Max iterations", 5, 50, 20, key=p + "iter", **KEEP)
+    eps = st.slider("Convergence eps", 0.05, 2.0, 0.5, step=0.05, key=p + "eps", **KEEP)
+    merge_frac = st.slider("Fuse regions closer than hr x", 0.1, 1.0, 0.5, step=0.05, key=p + "merge", **KEEP)
+    min_size = st.slider("Min region size (pixels)", 0, 300, 20, key=p + "min", **KEEP)
     f = min(1.0, max_side / max(ctx["w"], ctx["h"]))
     npx = int(round(ctx["w"] * f)) * int(round(ctx["h"] * f))
     st.caption(f"Works on a {int(round(ctx['w'] * f))} x {int(round(ctx['h'] * f))} px copy; "
@@ -801,6 +850,7 @@ def main():
                  "`g++ -O2 -shared -static -o engine.dll engine.cpp`")
         st.stop()
     _LIB["lib"] = lib
+    keep_settings_alive()
 
     with st.sidebar:
         st.header("1. Image")
@@ -818,12 +868,12 @@ def main():
     with st.sidebar:
         st.caption(f"{w} x {h} px")
         as_gray = st.radio("Treat image as", ["Color (RGB)", "Grayscale"], horizontal=True,
-                           key="img_mode") == "Grayscale"
+                           key="img_mode", **KEEP) == "Grayscale"
         st.caption("Thresholding methods always work on the grayscale image.")
         st.divider()
 
         st.header("2. Method & settings")
-        compare = st.checkbox("Compare two methods side by side", False, key="compare")
+        compare = st.checkbox("Compare two methods side by side", False, key="compare", **KEEP)
         slots = ["a", "b"] if compare else ["a"]
         ctx = dict(sig=sig, gray=gray, img=gray if as_gray else rgb, as_gray=as_gray, w=w, h=h)
 
@@ -833,7 +883,7 @@ def main():
             box = st.expander(title, expanded=True) if compare else st.container()
             with box:
                 default = 0 if slot == "a" else names.index("Agglomerative")
-                name = st.selectbox(title, names, index=default, key=f"{slot}_method")
+                name = st.selectbox(title, names, index=default, key=f"{slot}_method", **KEEP)
                 mid, settings_fn, _ = METHODS[name]
                 prm = settings_fn(f"{slot}_{mid}_", ctx)
             chosen[slot] = (name, prm)
@@ -849,7 +899,9 @@ def main():
             name, prm = chosen[slot]
             run_fn = METHODS[name][2]
             try:
-                with st.spinner(f"Running {name}..."):
+                # spinner under the Run button (last sidebar element): in the main area
+                # it pushed the previous results down while computing
+                with st.sidebar, st.spinner(f"Running {name}..."):
                     res = run_fn(lib, ctx, prm)
             except Exception as e:
                 st.error(f"{name}: {e}")
@@ -864,8 +916,14 @@ def main():
             return
         prefix = {"a": "A - ", "b": "B - "}[slot] if compare else ""
         st.subheader(prefix + saved["name"])
+        # ALWAYS exactly one caption line here, only its text changes. Adding the caption
+        # only when the settings changed shifted every result element below it by one
+        # position, so the browser rebuilt all images / charts (the page visibly jumped
+        # on the first settings change after each Run, and again on Run).
         if saved["key"] != current_key(slot):
             st.caption("Settings changed since this result was computed - press Run to update.")
+        else:
+            st.caption("Computed with the current settings.")
         display_result(saved["res"], compact=compare)
 
     if compare:
@@ -878,4 +936,5 @@ def main():
         show_slot("a")
 
 
-main()
+if __name__ == "__main__":      # `streamlit run app.py` runs the script as __main__;
+    main()                      # importing app (tests) only defines the functions
