@@ -366,35 +366,76 @@ def _plot_curve(curve, T, y_title, title):
     _show_chart((line + rule).properties(height=400, title=title))
 
 
-def _plot_histogram_multi(hist, thresholds, peaks, log_scale):
-    """Histogram with every threshold as a red line (and detected modes as green dashes)."""
+def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
+    """Spectral histogram: every class has its own colour (same colours as the 'Classes (colors)'
+    image), red-black lines = thresholds, triangles = detected modes, legend = class ranges."""
     import altair as alt
     import pandas as pd
-    df = pd.DataFrame({"gray": np.arange(256), "count": hist.astype(np.int64)})
-    ticks = list(range(0, 256, 16)) + [255]
-    base = alt.Chart(df).mark_area(
-        interpolate="step-after", opacity=0.75, color="#4c78a8",
-        line={"color": "#1f4e79", "strokeWidth": 1.5}
-    ).encode(
+    n = len(thresholds) + 1
+    edges = [0] + [t + 1 for t in thresholds] + [256]
+    hexes = ["#%02x%02x%02x" % tuple(int(v) for v in PALETTE[i % len(PALETTE)]) for i in range(n)]
+    names = []
+    for i in range(n):
+        extra = f"  (mean {means[i]:.0f})" if means is not None and i < len(means) else ""
+        names.append(f"Class {i}:  {edges[i]} - {edges[i + 1] - 1}{extra}")
+    cls = np.zeros(256, dtype=int)
+    for t in thresholds:
+        cls += (np.arange(256) > t)
+    df = pd.DataFrame({"gray": np.arange(256), "gray2": np.arange(1, 257),
+                       "count": hist.astype(np.int64), "class": [names[c] for c in cls]})
+    height = 420
+    # a huge single bin (e.g. the black background at gray 0) would flatten everything else:
+    # cut the axis just above the second-tallest bin and say how tall the cut bin really is
+    counts = hist.astype(np.int64)
+    order = np.argsort(counts)[::-1]
+    clipped = None
+    y_domain = None
+    if not log_scale and len(order) > 1 and counts[order[0]] > 3 * max(counts[order[1]], 1):
+        y_domain = [0, float(counts[order[1]]) * 1.25]
+        clipped = int(order[0])
+    ticks = list(range(0, 256, 32)) + [255]
+    bars = alt.Chart(df).mark_bar(opacity=0.9, clip=True, orient="vertical").encode(
         x=alt.X("gray:Q", title="Gray level (0 = black, 255 = white)",
-                scale=alt.Scale(domain=[0, 255], nice=False),
-                axis=alt.Axis(values=ticks, labelFontSize=13, titleFontSize=15)),
-        y=alt.Y("count:Q", title="Pixel count",
-                scale=alt.Scale(type="symlog" if log_scale else "linear"),
+                scale=alt.Scale(domain=[0, 256], nice=False),
+                axis=alt.Axis(values=ticks, labelFontSize=13, titleFontSize=15, grid=False)),
+        x2="gray2:Q",
+        y=alt.Y("count:Q", title="Pixel count" + (" (log scale)" if log_scale else ""),
+                scale=(alt.Scale(type="symlog") if log_scale
+                       else alt.Scale(domain=y_domain, nice=False, zero=True) if y_domain
+                       else alt.Scale(zero=True)),
                 axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
-        tooltip=[alt.Tooltip("gray:Q", title="Gray level"), alt.Tooltip("count:Q", title="Pixels")])
-    layers = base
+        color=alt.Color("class:N", scale=alt.Scale(domain=names, range=hexes),
+                        legend=alt.Legend(title=None, orient="bottom", columns=2, labelLimit=500,
+                                          labelFontSize=14, symbolSize=250, symbolType="square")),
+        tooltip=[alt.Tooltip("gray:Q", title="Gray level"), alt.Tooltip("count:Q", title="Pixels"),
+                 alt.Tooltip("class:N", title="Class")])
+    layers = bars
     if thresholds:
-        tdf = pd.DataFrame({"T": thresholds, "label": [f"T{i + 1}={t}" for i, t in enumerate(thresholds)]})
-        layers = layers + alt.Chart(tdf).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
+        tdf = pd.DataFrame({"T": [t + 1 for t in thresholds],
+                            "label": [f"T{i + 1} = {t}" for i, t in enumerate(thresholds)],
+                            "ypos": [4 + 22 * (i % 2) for i in range(len(thresholds))]})
+        layers = layers + alt.Chart(tdf).mark_rule(color="#111111", strokeWidth=3, strokeDash=[7, 4]
+                                                   ).encode(x="T:Q")
         layers = layers + alt.Chart(tdf).mark_text(
-            align="left", dx=6, dy=10, color="red", fontSize=15, fontWeight="bold"
-        ).encode(x="T:Q", y=alt.value(0), text="label:N")
+            align="left", dx=6, dy=2, baseline="top", color="#111111", fontSize=15, fontWeight="bold"
+        ).encode(x="T:Q", y=alt.Y("ypos:Q", scale=None), text="label:N")
     if peaks:
-        pdf = pd.DataFrame({"P": peaks})
-        layers = layers + alt.Chart(pdf).mark_rule(
-            color="green", strokeWidth=2, strokeDash=[6, 4]).encode(x="P:Q")
-    _show_chart(layers.properties(height=450, title="Gray-level histogram"))
+        pdf = pd.DataFrame({"P": [p + 0.5 for p in peaks], "label": [f"mode {p}" for p in peaks]})
+        layers = layers + alt.Chart(pdf).mark_point(
+            shape="triangle-up", size=260, filled=True, color="#111111", stroke="white", strokeWidth=1.5
+        ).encode(x="P:Q", y=alt.value(height - 12), tooltip=["label:N"])
+    if clipped is not None:
+        cdf = pd.DataFrame({"x": [clipped + 0.5],
+                            "label": [f"gray {clipped} = {int(counts[clipped]):,} px (bar cut)"]})
+        layers = layers + alt.Chart(cdf).mark_text(
+            align="left", dx=10, dy=0, baseline="top", color="#555555", fontSize=12, fontStyle="italic"
+        ).encode(x="x:Q", y=alt.value(34), text="label:N")
+    title = alt.TitleParams("Gray-level histogram and the class of every gray level",
+                            subtitle=["dashed lines = thresholds T1, T2, ...  (class = number of "
+                                      "thresholds below the gray level)"
+                                      + ("   |   triangles = detected modes" if peaks else "")],
+                            fontSize=18, subtitleFontSize=13)
+    _show_chart(layers.properties(height=height, title=title))
 
 
 def _plot_merge_heights(heights, m_init, n_final):
@@ -603,7 +644,7 @@ def spectral_run(lib, ctx, prm):
                 info=["**Thresholds:** " + (", ".join(str(t) for t in thr) if thr else "none")],
                 metrics=[("Separability \u03c3\u00b2_B / \u03c3\u00b2_T", f"{r['sep']:.3f}")],
                 table=rows, warning=warn,
-                plots=[("histmulti", r["hist"], thr, r["peaks"], prm["log"])])
+                plots=[("histmulti", r["hist"], thr, r["peaks"], prm["log"], r["means"])])
 
 
 # ----------------------------------------------------------------------------
