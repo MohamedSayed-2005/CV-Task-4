@@ -15,7 +15,7 @@ and displays the result.
 | a | Local thresholding | Block-wise Otsu / iterative (m x m sub-images, optional interpolation), adaptive mean, Sauvola |
 | b | K-Means | Random or K-Means++ init, restarts |
 | b | Region growing | Manual seeds, brightest pixels, or histogram peaks |
-| b | Agglomerative clustering | Single, complete, average, Ward; stop at K or at a merge distance |
+| b | Agglomerative clustering | Single (minimum distance) or complete (maximum distance) linkage; stop at K or at a merge distance |
 | b | Mean shift | Joint spatial-range kernel (flat or Gaussian), region fusion, minimum region size |
 
 ## Files

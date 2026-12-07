@@ -484,19 +484,8 @@ def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
                    "(lecture slide 5 rule).")
 
 
-def has_inversion(heights, rel_tol=1e-9):
-    """True if some merge happened at a smaller height than the previous merge.
-    (rel_tol ignores floating-point noise of the Lance-Williams updates.)"""
-    h = np.asarray(heights, dtype=np.float64)
-    if len(h) < 2:
-        return False
-    tol = rel_tol * np.maximum(1.0, np.abs(h[:-1]))
-    return bool(np.any(h[1:] < h[:-1] - tol))
-
-
 def _plot_merge_heights(heights, m_init, n_final):
-    """Merge height vs. number of clusters left (the top of the dendrogram).
-    The heights are NOT assumed to increase (centroid linkage can have inversions)."""
+    """Merge height vs. number of clusters left (the top of the dendrogram)."""
     import altair as alt
     import pandas as pd
     left = m_init - 1 - np.arange(len(heights))
@@ -512,9 +501,6 @@ def _plot_merge_heights(heights, m_init, n_final):
         tooltip=["clusters", "height"])
     rule = alt.Chart(pd.DataFrame({"n": [n_final]})).mark_rule(color="red", strokeWidth=3).encode(x="n:Q")
     _show_chart((line + rule).properties(height=350, title="Dendrogram top: merge distance (red = chosen cut)"))
-    if has_inversion(heights):
-        st.caption("Centroid linkage can merge at a smaller distance than a previous merge "
-                   "(inversion), so the curve isn't monotonic.")
 
 
 # ----------------------------------------------------------------------------
@@ -840,9 +826,7 @@ def local_run(lib, ctx, prm):
 # ----------------------------------------------------------------------------
 # Agglomerative clustering
 # ----------------------------------------------------------------------------
-AGG_LINKAGES = {"Average": 2, "Ward (least increase in variance)": 3,
-                "Complete (max distance)": 1, "Single (min distance)": 0,
-                "Centroid (distance between means)": 4}          # first entry = default
+AGG_LINKAGES = {"Complete (maximum distance)": 1, "Single (minimum distance)": 0}   # first = default
 
 
 def agg_settings(p, ctx):
