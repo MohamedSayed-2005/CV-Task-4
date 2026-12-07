@@ -96,9 +96,15 @@ def load_engine():
 
     # ---- spectral / local thresholding ----
     lib.spectral_threshold.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                       ctypes.c_int, u8, u8, i32, i32, i32, f64,
+                                       ctypes.c_int, ctypes.c_double, u8, u8, i32, i32, i32, f64,
                                        ctypes.POINTER(ctypes.c_double)]
     lib.spectral_threshold.restype = ctypes.c_int
+
+    lib.spectral_recursive.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
+                                       ctypes.c_int, ctypes.c_int, u8, i32, i32,
+                                       i32, ctypes.POINTER(ctypes.c_int), i32, ctypes.POINTER(ctypes.c_int),
+                                       i32, ctypes.c_int]
+    lib.spectral_recursive.restype = ctypes.c_int
 
     lib.local_threshold.argtypes = [u8, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                     ctypes.c_double, ctypes.c_int, ctypes.c_int, u8, u8]
@@ -172,7 +178,7 @@ def run_global_threshold(lib, gray, method):
     return out, int(t), hist, curve
 
 
-def run_spectral(lib, gray, method, n_classes, smooth):
+def run_spectral(lib, gray, method, n_classes, smooth, prom_rel=0.05):
     h, w = gray.shape
     src = np.ascontiguousarray(gray)
     out = np.empty((h, w), np.uint8)
@@ -182,13 +188,36 @@ def run_spectral(lib, gray, method, n_classes, smooth):
     peaks = np.full(16, -1, np.int32)
     means = np.zeros(16, np.float64)
     sep = ctypes.c_double()
-    nt = lib.spectral_threshold(src, w, h, method, n_classes, smooth, out, labels,
+    nt = lib.spectral_threshold(src, w, h, method, n_classes, smooth, float(prom_rel), out, labels,
                                 hist, thr, peaks, means, ctypes.byref(sep))
     if nt < 0:
         raise RuntimeError(f"spectral_threshold failed (code {nt})")
     return dict(out=out, labels=labels, hist=hist, thr=[int(t) for t in thr[:nt]],
                 peaks=[int(p) for p in peaks if p >= 0], means=means[:nt + 1].copy(),
                 sep=sep.value)
+
+
+SPEC_MAX_REGIONS = 50000          # rows of the region table the engine fills
+
+
+def run_spectral_recursive(lib, gray, smooth, prom_rel, min_region, max_depth):
+    """Recursive thresholding on connected regions (engine: spectral_recursive)."""
+    h, w = gray.shape
+    src = np.ascontiguousarray(gray)
+    out = np.empty((h, w), np.uint8)
+    labels = np.empty((h, w), np.int32)
+    hist = np.zeros(256, np.int32)
+    thr, peaks = np.full(2, -1, np.int32), np.full(16, -1, np.int32)
+    n_thr, n_peaks = ctypes.c_int(), ctypes.c_int()
+    info = np.zeros(SPEC_MAX_REGIONS * 5, np.int32)
+    n = lib.spectral_recursive(src, w, h, int(smooth), float(prom_rel), int(min_region), int(max_depth),
+                               out, labels, hist, thr, ctypes.byref(n_thr), peaks, ctypes.byref(n_peaks),
+                               info, SPEC_MAX_REGIONS)
+    if n < 0:
+        raise RuntimeError(f"spectral_recursive failed (code {n})")
+    return dict(out=out, labels=labels, hist=hist, n=n,
+                thr=[int(t) for t in thr[:n_thr.value]], peaks=[int(p) for p in peaks[:n_peaks.value]],
+                info=info[:min(n, SPEC_MAX_REGIONS) * 5].reshape(-1, 5).copy())
 
 
 def run_local_threshold(lib, gray, method, block, param, interpolate, min_contrast):
@@ -323,8 +352,17 @@ def _show_chart(chart):
         st.altair_chart(chart, use_container_width=True)
 
 
+WHITE_RULE = "Pixels >= T are white (T = first white gray level, lecture slide 5)."
+
+
+def _line_pos(T):
+    """x position of a threshold line: T = 256 ("nothing is white") is drawn at 255."""
+    return min(int(T), 255)
+
+
 def _plot_histogram(hist, T, log_scale):
-    """Large 256-bin histogram with labelled axes and the threshold as a red line."""
+    """Large 256-bin histogram with labelled axes and the threshold as a red line.
+    The label always shows the real T; only the line is clamped to the axis."""
     import altair as alt
     import pandas as pd
     df = pd.DataFrame({"gray": np.arange(256), "count": hist.astype(np.int64)})
@@ -341,16 +379,19 @@ def _plot_histogram(hist, T, log_scale):
                 axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
         tooltip=[alt.Tooltip("gray:Q", title="Gray level"),
                  alt.Tooltip("count:Q", title="Pixels")])
-    tdf = pd.DataFrame({"T": [T]})
+    tdf = pd.DataFrame({"T": [_line_pos(T)]})
     rule = alt.Chart(tdf).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
-    label = alt.Chart(tdf).mark_text(align="left", dx=8, dy=10, color="red",
-                                     fontSize=16, fontWeight="bold"
+    label = alt.Chart(tdf).mark_text(align="right" if T > 255 else "left", dx=-8 if T > 255 else 8,
+                                     dy=10, color="red", fontSize=16, fontWeight="bold"
                                      ).encode(x="T:Q", y=alt.value(0), text=alt.value(f"T = {T}"))
     _show_chart((base + rule + label).properties(height=450, title="Gray-level histogram"))
+    st.caption(WHITE_RULE + (" T = 256: no gray level reaches T, so no pixel is white."
+                             if T > 255 else ""))
 
 
 def _plot_curve(curve, T, y_title, title):
-    """Criterion curve versus threshold, with the chosen T marked."""
+    """Criterion curve versus threshold, with the chosen T marked.
+    curve[T] is the criterion of the split "gray < T | gray >= T"."""
     import altair as alt
     import pandas as pd
     df = pd.DataFrame({"T": np.arange(256), "v": curve}).dropna()
@@ -362,7 +403,7 @@ def _plot_curve(curve, T, y_title, title):
         y=alt.Y("v:Q", title=y_title, scale=alt.Scale(zero=False),
                 axis=alt.Axis(labelFontSize=13, titleFontSize=15)),
         tooltip=[alt.Tooltip("T:Q", title="T"), alt.Tooltip("v:Q", title=y_title)])
-    rule = alt.Chart(pd.DataFrame({"T": [T]})).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
+    rule = alt.Chart(pd.DataFrame({"T": [_line_pos(T)]})).mark_rule(color="red", strokeWidth=3).encode(x="T:Q")
     _show_chart((line + rule).properties(height=400, title=title))
 
 
@@ -372,7 +413,7 @@ def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
     import altair as alt
     import pandas as pd
     n = len(thresholds) + 1
-    edges = [0] + [t + 1 for t in thresholds] + [256]
+    edges = [0] + list(thresholds) + [256]       # T_k = first gray level of class k
     hexes = ["#%02x%02x%02x" % tuple(int(v) for v in PALETTE[i % len(PALETTE)]) for i in range(n)]
     names = []
     for i in range(n):
@@ -380,7 +421,7 @@ def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
         names.append(f"Class {i}:  {edges[i]} - {edges[i + 1] - 1}{extra}")
     cls = np.zeros(256, dtype=int)
     for t in thresholds:
-        cls += (np.arange(256) > t)
+        cls += (np.arange(256) >= t)
     df = pd.DataFrame({"gray": np.arange(256), "gray2": np.arange(1, 257),
                        "count": hist.astype(np.int64), "class": [names[c] for c in cls]})
     height = 420
@@ -411,7 +452,9 @@ def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
                  alt.Tooltip("class:N", title="Class")])
     layers = bars
     if thresholds:
-        tdf = pd.DataFrame({"T": [t + 1 for t in thresholds],
+        # bars span [gray, gray + 1) on a 0..256 axis, so x = T_k is exactly the class boundary
+        # (T_k = first gray level of the class above; T = 256 is the right edge, no clamping)
+        tdf = pd.DataFrame({"T": list(thresholds),
                             "label": [f"T{i + 1} = {t}" for i, t in enumerate(thresholds)],
                             "ypos": [4 + 22 * (i % 2) for i in range(len(thresholds))]})
         layers = layers + alt.Chart(tdf).mark_rule(color="#111111", strokeWidth=3, strokeDash=[7, 4]
@@ -432,10 +475,13 @@ def _plot_histogram_multi(hist, thresholds, peaks, log_scale, means=None):
         ).encode(x="x:Q", y=alt.value(34), text="label:N")
     title = alt.TitleParams("Gray-level histogram and the class of every gray level",
                             subtitle=["dashed lines = thresholds T1, T2, ...  (class = number of "
-                                      "thresholds below the gray level)"
+                                      "thresholds <= the gray level)"
                                       + ("   |   triangles = detected modes" if peaks else "")],
                             fontSize=18, subtitleFontSize=13)
     _show_chart(layers.properties(height=height, title=title))
+    if thresholds:
+        st.caption("Each T_k is the first gray level of the class above it: v >= T_k goes up "
+                   "(lecture slide 5 rule).")
 
 
 def has_inversion(heights, rel_tol=1e-9):
@@ -660,36 +706,88 @@ def make_thr_run(method, label, curve_ylabel, curve_title):
 # ----------------------------------------------------------------------------
 # Spectral (multi-level) thresholding
 # ----------------------------------------------------------------------------
+SPECTRAL_ALGS = {
+    "Recursive (Sonka, lecture slide 18)": 2,
+    "Multi-Otsu (max between-class variance)": 0,
+    "Histogram modes (K most prominent peaks)": 1,
+}
+
+
 def spectral_settings(p, ctx):
-    alg = st.selectbox("Algorithm", ["Multi-Otsu (max between-class variance)",
-                                     "Histogram modes (valleys between peaks)"], key=p + "alg", **KEEP)
-    method = 0 if alg.startswith("Multi-Otsu") else 1
-    n = st.slider("Number of classes (modes)", 3, 8, 3, key=p + "n", **KEEP)
-    smooth = 5
-    if method == 1:
+    alg = st.selectbox("Algorithm", list(SPECTRAL_ALGS.keys()), key=p + "alg", **KEEP)
+    method = SPECTRAL_ALGS[alg]
+    n, smooth, prom, conn, min_region, depth = 3, 5, 5, False, 64, 6
+    if method in (0, 1):
+        n = st.slider("Number of classes K", 3, 8, 3, key=p + "n", **KEEP)
+    else:
+        conn = st.checkbox("Split into connected regions (lecture reading)", True, key=p + "conn", **KEEP)
+        st.caption("No K: every region is split until its histogram has one significant peak"
+                   + (" (each connected region gets its own thresholds)." if conn
+                      else " (regions = gray-level intervals, one global set of thresholds)."))
+    if method in (1, 2):
         smooth = st.slider("Histogram smoothing radius", 0, 20, 5, key=p + "sm", **KEEP)
+        prom = st.slider("Min peak prominence (% of the tallest peak)", 1, 50, 5, step=1,
+                         key=p + "prom", **KEEP)
+    if method == 2 and conn:
+        min_region = st.slider("Min region size (pixels)", 8, 1000, 64, key=p + "minreg", **KEEP)
+        depth = st.slider("Max depth (splitting levels)", 1, 10, 6, key=p + "depth", **KEEP)
     log = st.checkbox("Log scale for histogram counts", False, key=p + "log", **KEEP)
-    return dict(method=method, n=n, smooth=smooth, log=log)
+    return dict(method=method, n=n, smooth=smooth, prom=prom, conn=conn, min_region=min_region,
+                depth=depth, log=log)
+
+
+def spectral_connected_run(lib, ctx, prm):
+    gray, w, h = ctx["gray"], ctx["w"], ctx["h"]
+    r = run_spectral_recursive(lib, gray, prm["smooth"], prm["prom"] / 100.0,
+                               prm["min_region"], prm["depth"])
+    n, info = r["n"], r["info"]
+    big = info[np.argsort(-info[:, 3], kind="stable")[:50]]          # largest 50 regions
+    rows = [{"region": int(i), "gray range": f"{mn} - {mx}", "mean gray": round(m10 / 10.0, 1),
+             "pixels": int(c), "share %": round(100.0 * c / (w * h), 2)} for i, mn, mx, c, m10 in big]
+    small = int(np.sum(info[:, 3] < prm["min_region"]))
+    lines = ["**Thresholds of the first split (whole image):** "
+             + (", ".join(str(t) for t in r["thr"]) if r["thr"] else "none")
+             + " ; deeper regions get their own thresholds."]
+    if n > len(rows):
+        lines.append(f"Table: the {len(rows)} largest of {n} regions"
+                     + (f" ({small} regions are smaller than {prm['min_region']} px)" if small else "") + ".")
+    warn = None
+    if n == 1:
+        warn = ("No region has two significant peaks, so nothing was split. "
+                "Lower the min peak prominence (%) or the smoothing radius.")
+    return dict(images=[(gray, "Input (gray)"), (r["out"], f"{n} regions (mean gray)"),
+                        (colorize_labels(r["labels"]), "Regions (colors)"),
+                        (boundaries_overlay(r["out"], r["labels"]), "Region boundaries (red)")],
+                info=lines, metrics=[("Regions found", f"{n:,}")], table=rows, warning=warn,
+                plots=[("histmulti", r["hist"], r["thr"], r["peaks"], prm["log"])])
 
 
 def spectral_run(lib, ctx, prm):
+    if prm["method"] == 2 and prm["conn"]:
+        return spectral_connected_run(lib, ctx, prm)
     gray, w, h = ctx["gray"], ctx["w"], ctx["h"]
-    r = run_spectral(lib, gray, prm["method"], prm["n"], prm["smooth"])
+    r = run_spectral(lib, gray, prm["method"], prm["n"], prm["smooth"], prm["prom"] / 100.0)
     thr = r["thr"]
     classes = len(thr) + 1
     counts = np.bincount(r["labels"].reshape(-1), minlength=classes)
-    edges = [0] + [t + 1 for t in thr] + [256]
+    edges = [0] + thr + [256]           # T_k = first gray level of class k (v >= T_k)
     rows = [{"class": i, "gray range": f"{edges[i]} - {edges[i + 1] - 1}",
              "mean gray": round(float(r["means"][i]), 1), "pixels": int(counts[i]),
              "share %": round(100.0 * counts[i] / (w * h), 2)} for i in range(classes)]
     warn = None
-    if classes < prm["n"]:
+    if prm["method"] == 2:
+        if classes == 1:
+            warn = ("No region has two significant peaks, so nothing was split. "
+                    "Lower the min peak prominence (%) or the smoothing radius.")
+    elif classes < prm["n"]:
         warn = (f"Only {classes} class(es) could be found (asked for {prm['n']}): the histogram has "
-                "fewer distinct modes. Try a smaller smoothing radius or Multi-Otsu.")
+                "fewer significant modes. Lower the min peak prominence (%) or the smoothing radius, "
+                "or use Multi-Otsu.")
     return dict(images=[(gray, "Input (gray)"),
                         (r["out"], f"{classes} classes (evenly spaced grays)"),
                         (colorize_labels(r["labels"]), "Classes (colors)")],
-                info=["**Thresholds:** " + (", ".join(str(t) for t in thr) if thr else "none")],
+                info=["**Thresholds** (first gray level of the next class): "
+                      + (", ".join(str(t) for t in thr) if thr else "none")],
                 metrics=[("Separability \u03c3\u00b2_B / \u03c3\u00b2_T", f"{r['sep']:.3f}")],
                 table=rows, warning=warn,
                 plots=[("histmulti", r["hist"], thr, r["peaks"], prm["log"], r["means"])])
@@ -734,7 +832,7 @@ def local_run(lib, ctx, prm):
     if prm["invert"]:
         out, gout = 255 - out, 255 - gout
     return dict(images=[(gray, "Input (gray)"), (gout, f"Global Otsu (T = {gT})"),
-                        (out, prm["label"]), (tmap, "Threshold used per pixel")],
+                        (out, prm["label"]), (tmap, "Threshold T per pixel (pixel >= T -> white)")],
                 metrics=[("White (global)", f"{100.0 * (gout == 255).mean():.1f}%"),
                          ("White (local)", f"{100.0 * (out == 255).mean():.1f}%")])
 

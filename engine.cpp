@@ -387,8 +387,19 @@ API int histogram_peak_seeds(const uint8_t* img, int w, int h, int ch, int n,
 
 // ===========================================================================
 // THRESHOLDING  (input: 8-bit gray image; output: binary 0 / 255)
-//   Otsu / local / spectral : pixel > T  -> 255 (foreground),  pixel <= T -> 0
-//   global Optimal (method 1): pixel >= T -> 255 (foreground),  pixel <  T -> 0
+//   ONE rule for every method (lecture, slide 5: "if f(x,y) < T then 0 else 255"):
+//       pixel >= T -> 255 (foreground),   pixel < T -> 0
+//   so every reported T is "the FIRST gray level that becomes white"
+//   (global Otsu, global optimal, every spectral T_k, every local T(x,y)).
+//   T = 256 is allowed and means "no gray level is white" (e.g. Otsu on a flat
+//   all-255 image).
+//
+//   The searches themselves (thr_otsu, thr_iterative, thr_multi_otsu, thr_modes,
+//   the local formulas) still find the LAST BLACK level t, i.e. the split
+//   "v <= t | v > t".  For integer v,  v > t  <=>  v >= t + 1,  and for a real t,
+//   v > t  <=>  v >= floor(t) + 1.  The exported functions convert with exactly
+//   these identities, so the binary images are the same as with "v > t"; only
+//   the reported numbers are shifted to the lecture's meaning.
 //
 // method ids:
 //   0 = Otsu                       (maximise between-class variance)
@@ -526,11 +537,14 @@ static int thr_dispatch(int method, const long* hist, long N, double* curve) {
     return thr_otsu(hist, N, curve);
 }
 
-// Global threshold over the whole image.
+// Global threshold over the whole image.   out = gray >= T ? 255 : 0
 //   hist_out : int32[256]   gray-level histogram
-//   curve_out: double[256]  Otsu -> between-class variance,
+//   curve_out: double[256]  Otsu -> curve_out[T] = between-class variance of the split
+//                                   "v < T | v >= T"  (curve_out[0] = NaN: nothing is
+//                                   below 0), so its maximum is at the returned T;
 //                           iterative -> all NaN (no curve)
-// Returns the threshold T (0..255), or <0 on bad arguments.
+// Returns T = first white gray level (0..256; 256 = no pixel is white), or <0 on
+// bad arguments.
 API int global_threshold(const uint8_t* gray, int w, int h, int method,
     uint8_t* out, int32_t* hist_out, double* curve_out) {
     if (!gray || !out || w <= 0 || h <= 0 || method < 0 || method > 1) return -1;
@@ -545,22 +559,49 @@ API int global_threshold(const uint8_t* gray, int w, int h, int method,
         for (long i = 0; i < N; ++i) out[i] = gray[i] >= Ti ? 255 : 0;
         return Ti;
     }
-    int T = thr_dispatch(method, hist, N, curve_out);            // Otsu: unchanged, pixel > T
-    for (long i = 0; i < N; ++i) out[i] = gray[i] > T ? 255 : 0;
+    // Otsu: thr_otsu() finds the last black level t (split "v <= t | v > t") and
+    // fills curve[t].  First white level T = t + 1 (v > t <=> v >= t + 1), and the
+    // curve is shifted by one so that curve_out[T] belongs to the split "< T | >= T".
+    double curve[256];
+    int t = thr_dispatch(method, hist, N, curve);
+    int T = t + 1;                                               // 1..256
+    if (curve_out)
+        for (int i = 1; i < 256; ++i) curve_out[i] = curve[i - 1];   // curve_out[0] stays NaN
+    for (long i = 0; i < N; ++i) out[i] = gray[i] >= T ? 255 : 0;  // T = 256: nothing white
     return T;
 }
 
 // ===========================================================================
 // SPECTRAL (multi-level) THRESHOLDING  -- histogram with MORE than 2 modes
 //   n_classes classes need n_classes-1 thresholds  T_1 < T_2 < ...
-//   a gray level v belongs to class c = #{ k : v > T_k }   (same "v > T" rule)
+//   a gray level v belongs to class c = #{ k : v >= T_k }   (same "v >= T" rule:
+//   T_k = first gray level of class k; class 0 = [0, T_1 - 1], ..., last = [T_K-1, 255])
+//   All three searches below return the LAST gray level of each class (t_k); the
+//   exported function converts once, after any method: T_k = t_k + 1.
 //
 //   method 0 = Multi-Otsu     : maximise the between-class variance over all
 //                               possible splits into K classes (exact, by
 //                               dynamic programming on the 256-bin histogram)
-//   method 1 = Histogram modes: smooth the histogram, keep the K strongest
-//                               peaks (modes), put T_k at the deepest valley
-//                               between two neighbouring modes
+//   method 1 = Histogram modes: smooth the histogram, keep the K most PROMINENT
+//                               significant peaks (modes), put T_k at the deepest
+//                               valley between two neighbouring modes
+//   method 2 = Recursive, gray-level intervals (Negm's version): Sonka's recursive
+//                               thresholding where a "region" is a gray-level interval
+//                               [a..b]: most prominent peak -> cut at the valleys on
+//                               both sides -> repeat inside every interval until each
+//                               has one significant peak.  No K.  Gives ONE global
+//                               set of thresholds.
+//   spectral_recursive() (below) = the same algorithm on CONNECTED image regions
+//                               (lecture reading, default in the app): every region
+//                               gets its own thresholds.
+//
+//   Peaks (shared by method 1, method 2 and spectral_recursive):
+//     histogram of the pixels being analysed (whole image or one region) -> box
+//     smoothing -> local maxima with their PROMINENCE.  A peak is SIGNIFICANT if
+//       prominence >= min_prom_rel * (tallest smoothed bin of that histogram)
+//     (relative to the analysed histogram, not to the image size, because sub-regions
+//     can be tiny compared to the image).  Peaks are always ranked by prominence, so a
+//     narrow spike on top of a hill does not beat a separate hill.
 // ===========================================================================
 static int thr_multi_otsu(const long* hist, long N, int K, int* thr) {
     double P[257], S[257];
@@ -602,63 +643,157 @@ static int thr_multi_otsu(const long* hist, long N, int K, int* thr) {
     return K - 1;
 }
 
-static int thr_modes(const long* hist, int K, int smooth_r, int* thr, int* peaks) {
-    double sm[256], tmp[256];
-    for (int i = 0; i < 256; ++i) sm[i] = (double)hist[i];
-    for (int pass = 0; pass < 2 && smooth_r > 0; ++pass) {      // box filter, twice
+// ---- peaks of a (smoothed) histogram together with their PROMINENCE ------------------
+// prominence = height of the peak above the higher of the two valleys that separate it
+// from a taller peak (or from the end of the histogram).  The histogram is 0 outside
+// 0..255, so a peak sitting at gray level 0 or 255 is judged like any other peak: a real
+// one (black background) is huge, a small rise towards 255 has a tiny prominence.
+struct HistPeak { int bin; double height, prom; };
+
+static void box_smooth2(const double* in, double* out, int r) {      // box filter, 2 passes
+    double a[256], b[256];
+    for (int i = 0; i < 256; ++i) a[i] = in[i];
+    for (int pass = 0; pass < 2 && r > 0; ++pass) {
         for (int i = 0; i < 256; ++i) {
             double s = 0.0; int c = 0;
-            for (int t = -smooth_r; t <= smooth_r; ++t) {
+            for (int t = -r; t <= r; ++t) {
                 int j = i + t;
-                if (j >= 0 && j < 256) { s += sm[j]; ++c; }
+                if (j >= 0 && j < 256) { s += a[j]; ++c; }
             }
-            tmp[i] = s / c;
+            b[i] = s / c;
         }
-        for (int i = 0; i < 256; ++i) sm[i] = tmp[i];
+        for (int i = 0; i < 256; ++i) a[i] = b[i];
     }
-    vector<int> cand;                                            // local maxima
-    for (int i = 0; i < 256; ++i) {
-        double left = i > 0 ? sm[i - 1] : -1.0;
-        double right = i < 255 ? sm[i + 1] : -1.0;
-        if (sm[i] > 0.0 && sm[i] > left && sm[i] >= right) cand.push_back(i);
+    for (int i = 0; i < 256; ++i) out[i] = a[i];
+}
+
+static vector<HistPeak> find_peaks(const double* sm) {               // sorted by bin
+    double pad[258];
+    pad[0] = 0.0; pad[257] = 0.0;
+    for (int i = 0; i < 256; ++i) pad[i + 1] = sm[i];
+    vector<HistPeak> pk;
+    for (int i = 1; i <= 256; ++i) {
+        double h = pad[i];
+        if (!(h > 0.0 && h > pad[i - 1] && h >= pad[i + 1])) continue;
+        double lmin = h, rmin = h;
+        for (int j = i - 1; j >= 0; --j) { if (pad[j] > h) break; lmin = std::min(lmin, pad[j]); }
+        for (int j = i + 1; j <= 257; ++j) { if (pad[j] > h) break; rmin = std::min(rmin, pad[j]); }
+        pk.push_back({i - 1, h, h - std::max(lmin, rmin)});
     }
-    std::sort(cand.begin(), cand.end(), [&](int a, int b) { return sm[a] > sm[b]; });
+    return pk;
+}
+
+// deepest valley between two peaks a < b (middle of the lowest plateau)
+static int valley_between(const double* sm, int a, int b) {
+    double mn = 1e300;
+    for (int j = a; j <= b; ++j) mn = std::min(mn, sm[j]);
+    int first = -1, last = -1;
+    for (int j = a; j <= b; ++j)
+        if (sm[j] <= mn + 1e-9) { if (first < 0) first = j; last = j; }
+    return (first + last) / 2;
+}
+
+// significant peaks of a smoothed histogram (sorted by bin):
+//   prominence >= min_prom_rel * (tallest smoothed bin of THIS histogram)
+static vector<HistPeak> significant_peaks(const double* sm, double min_prom_rel) {
+    double tallest = 0.0;
+    for (int i = 0; i < 256; ++i) tallest = std::max(tallest, sm[i]);
+    double min_prom = std::max(0.0, min_prom_rel) * tallest;
+    vector<HistPeak> sig;
+    for (const HistPeak& p : find_peaks(sm)) if (p.prom >= min_prom) sig.push_back(p);
+    return sig;
+}
+
+// ranking used everywhere: more prominent first (ties: taller, then darker)
+static bool more_prominent(const HistPeak& a, const HistPeak& b) {
+    if (a.prom != b.prom) return a.prom > b.prom;
+    if (a.height != b.height) return a.height > b.height;
+    return a.bin < b.bin;
+}
+
+// Lecture slide 18: "find the most significant peak, determine two thresholds as local
+// minima on either side of it".  sig = significant peaks sorted by bin (>= 2 of them).
+// Most significant = most prominent.  The cuts are the deepest valleys towards the
+// nearest significant peak on each side, returned as LAST BLACK levels (-1 = no cut):
+//   lower part = [.. lo],  middle part (holds the peak) = [lo+1 .. hi],  upper = [hi+1 ..]
+// (the valley bin itself goes to the darker side, as in thr_modes).
+static void cuts_around_top(const double* sm, const vector<HistPeak>& sig, int& top_bin, int& lo, int& hi) {
+    size_t top = 0;
+    for (size_t i = 1; i < sig.size(); ++i) if (more_prominent(sig[i], sig[top])) top = i;
+    top_bin = sig[top].bin;
+    lo = hi = -1;
+    if (top > 0) lo = std::min(valley_between(sm, sig[top - 1].bin, top_bin), top_bin - 1);
+    if (top + 1 < sig.size()) hi = std::max(valley_between(sm, top_bin, sig[top + 1].bin), top_bin);
+}
+
+// method 1: the K most PROMINENT significant peaks (min separation kept), one pass
+static int thr_modes(const long* hist, int K, int smooth_r, double min_prom_rel, int* thr, int* peaks) {
+    double h0[256], sm[256];
+    for (int i = 0; i < 256; ++i) h0[i] = (double)hist[i];
+    box_smooth2(h0, sm, smooth_r);
+    vector<HistPeak> cand = significant_peaks(sm, min_prom_rel);
+    std::sort(cand.begin(), cand.end(), more_prominent);
     int minsep = std::max(8, 2 * smooth_r);
     vector<int> chosen;
     for (size_t c = 0; c < cand.size() && (int)chosen.size() < K; ++c) {
         bool ok = true;
-        for (int q : chosen) if (std::abs(cand[c] - q) < minsep) { ok = false; break; }
-        if (ok) chosen.push_back(cand[c]);
+        for (int q : chosen) if (std::abs(cand[c].bin - q) < minsep) { ok = false; break; }
+        if (ok) chosen.push_back(cand[c].bin);
     }
     std::sort(chosen.begin(), chosen.end());
     for (size_t i = 0; i < chosen.size() && i < 16; ++i) peaks[i] = chosen[i];
     int nt = 0;
-    for (size_t i = 0; i + 1 < chosen.size(); ++i) {             // valley between modes
-        int a = chosen[i], b = chosen[i + 1];
-        double mn = 1e300;
-        for (int j = a; j <= b; ++j) mn = std::min(mn, sm[j]);
-        int first = -1, last = -1;
-        for (int j = a; j <= b; ++j)
-            if (sm[j] <= mn + 1e-9) { if (first < 0) first = j; last = j; }
-        thr[nt++] = (first + last) / 2;
-    }
+    for (size_t i = 0; i + 1 < chosen.size(); ++i) thr[nt++] = valley_between(sm, chosen[i], chosen[i + 1]);
     return nt;
 }
 
-// gray        : uint8 image
-// out         : uint8, class c painted with c*255/(classes-1)  (evenly spaced grays)
-// labels      : uint8 class index per pixel
-// hist_out    : int32[256]
-// thr_out     : int32[16]   thresholds found (rest = -1)
-// peaks_out   : int32[16]   modes found by method 1 (rest = -1)
-// means_out   : double[16]  mean gray level of every class
-// sep_out     : separability  sigma_B^2 / sigma_T^2  of the final classes
+// method 2: RECURSIVE thresholding on GRAY-LEVEL INTERVALS (Negm's version of Sonka's
+// algorithm "Recursive multi-spectral thresholding", lecture slide 18).  One spectral band,
+// so a region = the pixels whose gray level lies in [a..b].  Histogram of the region ->
+// smooth -> significant peaks.
+//   * 0 or 1 significant peak : the region is final
+//   * otherwise : take the most prominent peak, cut at the valley on each side (towards
+//     the neighbouring significant peak), which splits the region into up to 3
+//     sub-regions, and repeat the same steps inside every sub-region.
+// Returns last black levels in thr (converted to first white levels by the caller).
+static void rec_interval(const long* hist, int a, int b, int smooth_r, double min_prom_rel,
+                         vector<int>& thr, vector<int>& leafPeaks) {
+    double h0[256] = {0}, sm[256];
+    for (int i = a; i <= b; ++i) h0[i] = (double)hist[i];
+    box_smooth2(h0, sm, smooth_r);
+    vector<HistPeak> sig = significant_peaks(sm, min_prom_rel);
+    if (sig.size() < 2 || thr.size() > 13) {
+        if (sig.size() == 1) leafPeaks.push_back(sig[0].bin);
+        return;
+    }
+    int pk, lo, hi;
+    cuts_around_top(sm, sig, pk, lo, hi);
+    if (lo >= 0) thr.push_back(lo);
+    if (hi >= 0) thr.push_back(hi);
+    if (lo >= 0) rec_interval(hist, a, lo, smooth_r, min_prom_rel, thr, leafPeaks);
+    rec_interval(hist, lo >= 0 ? lo + 1 : a, hi >= 0 ? hi : b, smooth_r, min_prom_rel, thr, leafPeaks);
+    if (hi >= 0) rec_interval(hist, hi + 1, b, smooth_r, min_prom_rel, thr, leafPeaks);
+}
+
+// gray         : uint8 image
+// method       : 0 Multi-Otsu, 1 K most prominent peaks, 2 recursive on gray-level intervals
+// n_classes    : K (methods 0 and 1; ignored by method 2, which finds its own number)
+// smooth_radius: histogram smoothing (methods 1, 2)
+// min_prom_rel : a peak is significant if its prominence >= min_prom_rel * the tallest
+//                smoothed bin (a FRACTION, e.g. 0.05; methods 1, 2)
+// out          : uint8, class c painted with c*255/(classes-1)  (evenly spaced grays)
+// labels       : uint8 class index per pixel
+// hist_out     : int32[256]
+// thr_out      : int32[16]   thresholds T_k found = first gray level of class k (rest = -1)
+// peaks_out    : int32[16]   modes found by method 1 / the peak left in every final region (2)
+// means_out    : double[16]  mean gray level of every class
+// sep_out      : separability  sigma_B^2 / sigma_T^2  of the final classes
 // Returns the number of thresholds found (classes = that + 1) or <0 on error.
 API int spectral_threshold(const uint8_t* gray, int w, int h, int method, int n_classes,
-    int smooth_radius, uint8_t* out, uint8_t* labels,
+    int smooth_radius, double min_prom_rel, uint8_t* out, uint8_t* labels,
     int32_t* hist_out, int32_t* thr_out, int32_t* peaks_out,
     double* means_out, double* sep_out) {
-    if (!gray || !out || w <= 0 || h <= 0 || method < 0 || method > 1 ||
+    if (!gray || !out || w <= 0 || h <= 0 || method < 0 || method > 2 ||
         n_classes < 2 || n_classes > 16) return -1;
     long N = (long)w * h;
     long hist[256] = { 0 };
@@ -672,22 +807,34 @@ API int spectral_threshold(const uint8_t* gray, int w, int h, int method, int n_
     int nz = 0;
     for (int i = 0; i < 256; ++i) if (hist[i] > 0) ++nz;
     int K = std::min(n_classes, nz);
+    int sr = std::max(0, smooth_radius);
 
     int thr[16], peaks[16];
     for (int i = 0; i < 16; ++i) { thr[i] = -1; peaks[i] = -1; }
     int nt = 0;
-    if (K >= 2) {
+    if (method == 2) {
+        vector<int> t, lp;
+        rec_interval(hist, 0, 255, sr, min_prom_rel, t, lp);
+        std::sort(t.begin(), t.end());
+        t.erase(std::unique(t.begin(), t.end()), t.end());
+        std::sort(lp.begin(), lp.end());
+        for (size_t i = 0; i < t.size() && nt < 15; ++i) thr[nt++] = t[i];
+        for (size_t i = 0; i < lp.size() && i < 16; ++i) peaks[i] = lp[i];
+    } else if (K >= 2) {
         if (method == 0) nt = thr_multi_otsu(hist, N, K, thr);
-        else nt = thr_modes(hist, K, std::max(0, smooth_radius), thr, peaks);
+        else nt = thr_modes(hist, K, sr, min_prom_rel, thr, peaks);
     }
+    // last gray level of a class t_k -> first gray level of the next class T_k = t_k + 1
+    // (v > t_k <=> v >= t_k + 1 for integer v, so the classes do not change)
+    for (int i = 0; i < nt; ++i) thr[i] += 1;
     for (int i = 0; i < nt; ++i) if (thr_out) thr_out[i] = thr[i];
     for (int i = 0; i < 16; ++i) if (peaks_out) peaks_out[i] = peaks[i];
 
     int classes = nt + 1;
     uint8_t cls[256], paint[16];
     for (int v = 0; v < 256; ++v) {
-        int c = 0;
-        while (c < nt && v > thr[c]) ++c;
+        int c = 0;                                   // c = #{ k : v >= T_k }
+        for (int k = 0; k < nt; ++k) if (v >= thr[k]) ++c;
         cls[v] = (uint8_t)c;
     }
     for (int c = 0; c < classes; ++c)
@@ -718,6 +865,183 @@ API int spectral_threshold(const uint8_t* gray, int w, int h, int method, int n_
 }
 
 // ===========================================================================
+// RECURSIVE SPECTRAL THRESHOLDING ON CONNECTED REGIONS
+// (Sonka, Algorithm "Recursive multi-spectral thresholding", lecture slide 18)
+//   1. Initialise the whole image as a single region.
+//   2. Compute a smoothed histogram of the region, find the most significant peak and
+//      determine two thresholds as local minima on either side of it.
+//   3. Segment the region into sub-regions according to these thresholds.
+//      "Regions for the next processing steps are those in the segmented image."
+//   4. Repeat steps 2-3 for each region until each region's histogram contains only
+//      one significant peak.
+// Our reading of step 3: the pixels of the region are split into  v < T_lo,
+// T_lo <= v < T_hi  and  v >= T_hi  (rule "pixel >= T", lecture slide 5), and every
+// 4-CONNECTED component of each part becomes a new region.  So every region gets its
+// OWN thresholds from its OWN histogram (unlike method 2 of spectral_threshold, where a
+// region is a gray-level interval and the thresholds are global).
+//   - peaks: smoothed histogram (box filter, 2 passes), significant if
+//     prominence >= min_prom_rel * tallest smoothed bin of the region; most significant
+//     = most prominent; T_lo / T_hi = first white level after the deepest valley towards
+//     the nearest significant peak on the left / right (no peak on a side -> no cut).
+//   - a region is final if it has <= 1 significant peak, fewer than min_region_size
+//     pixels, is at depth max_depth, or if the split changes nothing (one part, one
+//     component).
+//   - explicit work stack (no C++ recursion) and iterative flood fill.
+// Cost: every level of the tree touches each pixel O(1) times (histogram, split, flood
+// fill) plus O(256 * (2r+1)) per region for the smoothed histogram, so about
+// O(depth * N + regions * 256 * r).
+//
+// out         : uint8, every final region painted with its mean gray (rounded)
+// labels      : int32, final region id per pixel (0..n-1, ordered by mean gray)
+// hist_out    : int32[256] histogram of the whole image
+// thr_top     : int32[2]   cuts of the FIRST split of the whole image (first white
+//               levels, ascending); *n_thr_top = how many (0..2)
+// peaks_top   : int32[16]  significant peaks of the whole image; *n_peaks_top = how many
+// region_info : int32[max_regions * 5]  per region (in id order):
+//               id, min gray, max gray, pixel count, round(mean * 10)
+// Returns the number of regions (all pixels are labelled even if > max_regions), or <0.
+// ===========================================================================
+API int spectral_recursive(const uint8_t* gray, int w, int h, int smooth_radius, double min_prom_rel,
+    int min_region_size, int max_depth,
+    uint8_t* out, int32_t* labels, int32_t* hist_out,
+    int32_t* thr_top, int* n_thr_top, int32_t* peaks_top, int* n_peaks_top,
+    int32_t* region_info, int max_regions) {
+    if (!gray || !out || !labels || w <= 0 || h <= 0) return -1;
+    const long N = (long)w * h;
+    const int sr = std::max(0, smooth_radius);
+    if (min_region_size < 1) min_region_size = 1;
+    if (max_depth < 0) max_depth = 0;
+    if (n_thr_top) *n_thr_top = 0;
+    if (n_peaks_top) *n_peaks_top = 0;
+    if (hist_out) {
+        long hh[256] = { 0 };
+        for (long i = 0; i < N; ++i) hh[gray[i]]++;
+        for (int i = 0; i < 256; ++i) hist_out[i] = (int32_t)hh[i];
+    }
+
+    struct Region { vector<int> px; int depth; };
+    struct Final { long cnt; double sum; int mn, mx; };
+    vector<Region> stack;
+    vector<Final> fin;
+    vector<int> lab((size_t)N, -1);
+    vector<int> inreg((size_t)N, -1), seen((size_t)N, -1);   // stamps: no reset needed
+    vector<uint8_t> part((size_t)N, 0);
+    int stamp = 0;
+
+    {
+        Region all;
+        all.depth = 0;
+        all.px.resize((size_t)N);
+        for (long i = 0; i < N; ++i) all.px[(size_t)i] = (int)i;
+        stack.push_back(std::move(all));
+    }
+    auto finalize = [&](const vector<int>& px) {
+        Final f{ 0, 0.0, 255, 0 };
+        int id = (int)fin.size();
+        for (int p : px) {
+            int v = gray[p];
+            lab[(size_t)p] = id;
+            f.cnt++; f.sum += v;
+            if (v < f.mn) f.mn = v;
+            if (v > f.mx) f.mx = v;
+        }
+        fin.push_back(f);
+        };
+
+    static const int dx[4] = { 1, -1, 0, 0 };
+    static const int dy[4] = { 0, 0, 1, -1 };
+    vector<int> fill;
+    bool first = true;
+    while (!stack.empty()) {
+        Region R = std::move(stack.back());
+        stack.pop_back();
+        bool top = first;
+        first = false;
+        long n = (long)R.px.size();
+        if (!top && (n < min_region_size || R.depth >= max_depth)) { finalize(R.px); continue; }
+
+        // ---- step 2: smoothed histogram of the region, significant peaks, two cuts ----
+        double h0[256] = { 0 }, sm[256];
+        for (int p : R.px) h0[gray[p]] += 1.0;
+        box_smooth2(h0, sm, sr);
+        vector<HistPeak> sig = significant_peaks(sm, min_prom_rel);
+        if (top && peaks_top) {
+            int k = 0;
+            for (const HistPeak& p : sig) if (k < 16) peaks_top[k++] = p.bin;
+            if (n_peaks_top) *n_peaks_top = k;
+        }
+        if (sig.size() <= 1 || n < min_region_size || R.depth >= max_depth) { finalize(R.px); continue; }
+        int pk, lo, hi;
+        cuts_around_top(sm, sig, pk, lo, hi);
+        int T_lo = lo >= 0 ? lo + 1 : -1;               // first white levels (v >= T)
+        int T_hi = hi >= 0 ? hi + 1 : -1;
+        if (top) {
+            int k = 0;
+            if (T_lo >= 0 && thr_top) thr_top[k++] = T_lo;
+            if (T_hi >= 0 && thr_top) thr_top[k++] = T_hi;
+            if (n_thr_top) *n_thr_top = k;
+        }
+
+        // ---- step 3: split by the thresholds, then into 4-connected components ----
+        int st = stamp++;
+        for (int p : R.px) {
+            int v = gray[p];
+            inreg[(size_t)p] = st;
+            part[(size_t)p] = (uint8_t)((T_lo >= 0 && v < T_lo) ? 0 : (T_hi >= 0 && v >= T_hi) ? 2 : 1);
+        }
+        vector<Region> kids;
+        for (int s : R.px) {
+            if (seen[(size_t)s] == st) continue;
+            Region c;
+            c.depth = R.depth + 1;
+            seen[(size_t)s] = st;
+            fill.clear();
+            fill.push_back(s);
+            uint8_t ps = part[(size_t)s];
+            while (!fill.empty()) {
+                int p = fill.back();
+                fill.pop_back();
+                c.px.push_back(p);
+                int px = p % w, py = p / w;
+                for (int d = 0; d < 4; ++d) {
+                    int nx = px + dx[d], ny = py + dy[d];
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                    int q = ny * w + nx;
+                    if (inreg[(size_t)q] != st || seen[(size_t)q] == st || part[(size_t)q] != ps) continue;
+                    seen[(size_t)q] = st;
+                    fill.push_back(q);
+                }
+            }
+            kids.push_back(std::move(c));
+        }
+        if (kids.size() == 1) { finalize(kids[0].px); continue; }   // split changed nothing
+        // ---- step 4: the sub-regions are processed in turn ----
+        for (Region& c : kids) stack.push_back(std::move(c));
+    }
+
+    // ---- final regions ordered by mean gray: ids, painted image, region table ----
+    int nreg = (int)fin.size();
+    vector<int> order((size_t)nreg), newId((size_t)nreg);
+    for (int i = 0; i < nreg; ++i) order[(size_t)i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return fin[(size_t)a].sum / fin[(size_t)a].cnt < fin[(size_t)b].sum / fin[(size_t)b].cnt; });
+    for (int i = 0; i < nreg; ++i) newId[(size_t)order[(size_t)i]] = i;
+    for (long i = 0; i < N; ++i) {
+        int r = lab[(size_t)i];
+        labels[i] = newId[(size_t)r];
+        out[i] = clamp_u8(fin[(size_t)r].sum / fin[(size_t)r].cnt);
+    }
+    if (region_info)
+        for (int i = 0; i < nreg && i < max_regions; ++i) {
+            const Final& f = fin[(size_t)order[(size_t)i]];
+            int32_t* row = region_info + (size_t)i * 5;
+            row[0] = i; row[1] = f.mn; row[2] = f.mx; row[3] = (int32_t)f.cnt;
+            row[4] = (int32_t)std::lround(f.sum / f.cnt * 10.0);
+        }
+    return nreg;
+}
+
+// ===========================================================================
 // LOCAL THRESHOLDING  (non-uniform illumination)
 //   method 0 = block-wise Otsu       (lecture: split into m x m sub-images,
 //   method 1 = block-wise iterative    one threshold T_ij per block)
@@ -728,8 +1052,13 @@ API int spectral_threshold(const uint8_t* gray, int w, int h, int method, int n_
 //   method 2 = adaptive mean   : T(x,y) = local mean - C          (param = C)
 //   method 3 = Sauvola         : T = m * (1 + k * (s / 128 - 1))  (param = k)
 //       (sliding window of size `block`, computed with integral images)
-//   pixel > T(x,y) -> 255, else 0.
-// tmap_out : uint8 image of the threshold used at every pixel (for display).
+//   The formulas above give a real "last black" value T(x,y) (block methods: the
+//   block's last black level, or its bilinear interpolation).  Every pixel then uses
+//   the first white level  T'(x,y) = floor(T(x,y)) + 1  and
+//   pixel >= T'(x,y) -> 255, else 0        (same pixels as  pixel > T(x,y)).
+//   Without interpolation a block threshold t becomes T' = t + 1.
+// tmap_out : uint8 image of T'(x,y) at every pixel, clamped to 0..255 for display
+//            (T' can be < 0 = all white, or > 255 = all black, e.g. adaptive mean).
 // ===========================================================================
 API int local_threshold(const uint8_t* gray, int w, int h, int method, int block, double param,
     int interpolate, int min_contrast, uint8_t* out, uint8_t* tmap_out) {
@@ -837,8 +1166,10 @@ API int local_threshold(const uint8_t* gray, int w, int h, int method, int block
         }
     }
     for (long i = 0; i < N; ++i) {
-        out[i] = (float)gray[i] > T[i] ? 255 : 0;
-        if (tmap_out) tmap_out[i] = clamp_u8((double)T[i]);
+        // first white level: v > T  <=>  v >= floor(T) + 1   (v integer, T real)
+        double Tw = std::floor((double)T[i]) + 1.0;
+        out[i] = (double)gray[i] >= Tw ? 255 : 0;
+        if (tmap_out) tmap_out[i] = (uint8_t)(Tw < 0.0 ? 0.0 : (Tw > 255.0 ? 255.0 : Tw));
     }
     return 0;
 }
